@@ -1,0 +1,120 @@
+# =============================================================================
+# Profile: Indoor High Detail (4 cm Dense Map / 20 cm Tracking ikd-Tree)
+# =============================================================================
+# Best for: Rooms, offices, hallways, labs, and detailed architectural scans
+#           at normal walking speed (~0.5–1.5 m/s).
+# Select via: `profile: "indoor_high_detail.yaml"` in config.yaml, or
+#             `./Livox_Mapping profile=indoor_high_detail.yaml`
+# =============================================================================
+
+name: "Indoor High Detail"
+description: "4 cm dense indoor map with 20 cm tracking ikd-Tree and 0.65 m handheld blind zone"
+
+# -----------------------------------------------------------------------------
+# 1. SENSOR & PACKET PREPROCESSING
+# -----------------------------------------------------------------------------
+sensor:
+  # Mid-360 built-in IMU reports linear acceleration in units of g (~1.0 at rest).
+  # Set true to convert g -> m/s^2 (* 9.80665). Set false ONLY if feeding an
+  # external ROS 2 IMU topic that already publishes SI m/s^2.
+  acc_in_g: true
+
+  # Use the Mid-360's internal 64-bit hardware nanosecond clock shared across LiDAR
+  # and IMU packets (eliminates OS UDP jitter for crisp motion undistortion).
+  use_hardware_timestamps: true
+
+  # Discard Mid-360 noise-tagged points: spatial/edge-dragging (0x03),
+  # atmospheric/dust (0x0C), and low-confidence returns (0x30). Keep true!
+  strict_tag_filter: true
+
+  # Scan accumulation window in milliseconds (100.0 ms = 10 Hz standard Mid-360 frame).
+  scan_period_ms: 100.0
+
+  # Optional timed recording stop (useful for automated headless captures).
+  auto_stop_enabled: false
+  auto_stop_secs: 60.0
+
+# -----------------------------------------------------------------------------
+# 2. FAST-LIO2 ODOMETRY, MAPPING & IMU/EXTRINSICS
+# -----------------------------------------------------------------------------
+lio:
+  # LiDAR scan format ("Avia" is the native Livox Mid-360 non-repetitive scan format).
+  lidar_type: "Avia"
+  feature_extract_enable: false  # FAST-LIO2 registers direct raw/downsampled surfaces (no edge extraction)
+
+  # Keep 1 out of every N raw LiDAR points for IEKF tracking (1 = all, 2 = high detail, 3–4 = faster).
+  # Note: The decoupled dense output map still uses dense points independently!
+  point_filter_num: 2
+
+  # Minimum valid range in meters — points closer than this are discarded.
+  # Keep >= 0.65 m when handheld (prevents your body/hands from corrupting SLAM),
+  # or set to your robot's chassis radius when vehicle-mounted.
+  blind: 0.65
+
+  n_scans: 4                     # Mid-360 has 4 laser scan lines
+  scan_rate: 10                  # Nominal scan rate in Hz
+  timestamp_unit: "Us"           # Per-point offset time unit ("Ns" | "Us" | "Ms" | "Sec")
+
+  # Odometry & ikd-Tree tracking voxel sizes (meters).
+  # IMPORTANT: Keep >= 0.20 m for Mid-360 because its ~2 cm range noise can destabilize
+  # plane-normal fitting if tracking voxels are too small.
+  filter_size_surf: 0.20
+  filter_size_map: 0.20
+
+  # Decoupled high-resolution output map: keeps tracking stable at 20 cm while
+  # accumulating and exporting a crisp 4 cm 3D map.
+  use_dense_map: true
+  dense_map_voxel: 0.04          # Output map resolution in meters (0.04 = 4 cm; lower = more RAM)
+
+  # Skip inserting frames with abnormally high plane residuals or sudden pose jumps into the map.
+  divergence_guard: true
+
+  # Local ikd-Tree sliding cube size (m) and maximum LiDAR detection range (m).
+  # cube_len is automatically clamped >= 3.5 * det_range to prevent sudden map wipes.
+  cube_len: 500.0
+  det_range: 60.0                # 60 m is ample indoors and keeps noise low
+  fov_deg: 360.0                 # Mid-360 horizontal field of view
+
+  # IEKF IMU noise covariances (raise gyr_cov/acc_cov slightly on high-vibration platforms).
+  gyr_cov: 0.1
+  acc_cov: 0.1
+  b_gyr_cov: 0.0001
+  b_acc_cov: 0.0001
+
+  # Online extrinsic calibration: keep false for Mid-360's rigid factory-calibrated built-in IMU!
+  extrinsic_est_en: false
+  time_sync_en: false
+  time_offset_lidar_to_imu: 0.0  # Fixed time offset (s) subtracted from IMU relative to LiDAR
+
+  # Mid-360 factory LiDAR-to-IMU rigid transform (meters & 3x3 row-major rotation matrix).
+  extrinsic_t: [-0.011, -0.02329, 0.04412]
+  extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+  # Max Gauss-Newton IEKF iterations per scan (4 = high precision, 3 = faster on low-power CPUs).
+  max_iteration: 4
+
+# -----------------------------------------------------------------------------
+# 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)
+# -----------------------------------------------------------------------------
+slam:
+  enabled: true                  # Enable multi-scan keyframes, loop closure & relocalization
+  keyframe_dist_m: 0.60          # Insert a new keyframe every N meters traveled
+  keyframe_angle_deg: 20.0       # ...or every N degrees rotated
+  loop_closure_enabled: true     # Detect revisited areas & run sparse SE(3) Pose-Graph Optimization
+  loop_search_radius_m: 3.5      # Spatial radius (m) to search candidate loop keyframes
+  loop_min_kf_gap: 20            # Minimum keyframe index separation before checking a loop
+  loop_max_icp_rmse: 0.05        # Max accepted point-to-plane ICP RMSE (m) — stricter prevents false loops
+  loop_min_fitness: 0.58         # Min fraction of overlapping inlier points (0.0–1.0) to accept a loop
+  auto_relocalize: true          # Automatically relocalize (360 deg yaw + gravity + ICP) after drops/loss
+
+# -----------------------------------------------------------------------------
+# 4. MOVING-OBJECT / GHOST CLEANUP (3D FREE-SPACE RAY-CARVING)
+# -----------------------------------------------------------------------------
+dynamic_filter:
+  enabled: true                  # Erase smears left by walking people or moving vehicles
+  live_carving: true             # Carve ghosts in real time as subsequent rays pass through empty space
+  min_clear_obs: 3               # Number of separate frames seeing through a voxel before erasing it
+  clear_ratio: 1.5               # Erase when pass-through rays >= static_hits * clear_ratio (lower = aggressive)
+  max_carve_range_m: 15.0        # Maximum distance along rays (m) to carve dynamic ghosts
+  stop_margin_m: 0.28            # Stop carving this far before wall hits so static walls stay untouched
+  rays_per_frame: 1000           # Sampled carving rays per 10 Hz scan (higher = faster cleanup, more CPU)

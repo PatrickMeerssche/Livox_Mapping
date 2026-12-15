@@ -1,0 +1,223 @@
+# =============================================================================
+# Livox_Mapping — Master Environment Configuration (config.yaml)
+# =============================================================================
+# This file controls *environment* settings: which sensor/SLAM profile to load,
+# runtime mode (headless vs GUI), network IP/ports, map export, logging, and
+# all ROS 2 node/frame/rate/topic names.
+#
+# All LiDAR, IMU, FAST-LIO2, Loop Closure, Relocalization, and Ray-Carving
+# algorithm parameters live inside the `profiles/` folder so you can switch
+# entire robot/environment presets by changing ONE line (`profile:`) below.
+#
+# Quick CLI overrides (never overwrite this file):
+#   ./Livox_Mapping                                   # Use settings below
+#   ./Livox_Mapping profile=indoor_high_detail.yaml   # Override active profile
+#   ./Livox_Mapping --gui                             # Open Vulkan 3D GUI
+#   ./Livox_Mapping --mode sim                        # Offline simulator test
+#   ./Livox_Mapping --input ros2_topics               # Replay from ros2 bag
+#   ./Livox_Mapping --list-profiles                   # Show available profiles
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# 1. ACTIVE PROFILE
+# -----------------------------------------------------------------------------
+# Filename of a YAML profile inside `profiles_dir` (or an absolute path).
+# Built-in profiles:
+#   - "indoor_high_detail.yaml" : 4 cm output map, 20 cm tracking (rooms/buildings)
+#   - "balanced_mid360.yaml"    : 8 cm output map, 30 cm tracking (general purpose)
+#   - "outdoor_fast.yaml"       : 15 cm output map, 50 cm tracking (large areas / SBCs)
+#   - "custom_template.yaml"    : Copy & edit to build your own robot profile
+profile: "balanced_mid360.yaml"
+
+# Directory searched when `profile` is a relative filename.
+profiles_dir: "./profiles"
+
+# -----------------------------------------------------------------------------
+# 2. RUNTIME BEHAVIOR
+# -----------------------------------------------------------------------------
+runtime:
+  # true  = Headless ROS 2 node (no window, zero GPU required — default for robots/SSH)
+  # false = Open the interactive Vulkan (wgpu) 3D GUI alongside the ROS 2 node
+  headless: true
+
+  # true  = Start mapping/preview/sim immediately upon launch
+  # false = Boot idle and wait for a ROS 2 `start` command on ~/cmd/control or /start
+  auto_start: true
+
+  # Session mode:
+  #   "mapping" : Full FAST-LIO2 + Pose-Graph SLAM + Auto-Reloc + Moving-Object Cleanup
+  #   "preview" : Live raw LiDAR point cloud preview only (no SLAM, useful for aiming)
+  #   "sim"     : Built-in synthetic room/corridor simulator (no Mid-360 hardware needed)
+  mode: "mapping"
+
+  # Where LiDAR & IMU data comes from:
+  #   "livox_sdk2"  : Direct UDP from Livox Mid-360 via vendored Livox-SDK2 (lowest latency)
+  #   "ros2_topics" : Subscribe to ROS 2 PointCloud2 + Imu topics (e.g. `ros2 bag play`
+  #                   or an external livox_ros_driver2 node; configure under ros2.topics.in_*)
+  input_source: "livox_sdk2"
+
+# -----------------------------------------------------------------------------
+# 3. LIVOX MID-360 NETWORKING (used when runtime.input_source == "livox_sdk2")
+# -----------------------------------------------------------------------------
+network:
+  # Local IPv4 address of the Ethernet interface connected to the Mid-360.
+  #   "auto"          : Automatically selects the active wired 192.168.1.x interface
+  #                     (recommended — works across laptops/robots without editing!).
+  #   "192.168.1.1"   : Pin an explicit local interface IPv4 if you have multiple NICs.
+  host_ip: "auto"
+
+  # Mid-360 factory multicast group (leave at 224.1.1.5 unless reconfigured in Livox Viewer 2).
+  multicast_ip: "224.1.1.5"
+
+  # UDP ports on the Mid-360 LiDAR itself (factory defaults — rarely changed).
+  lidar_ports:
+    cmd: 56100
+    push: 56200
+    point: 56300
+    imu: 56400
+    log: 56500
+
+  # UDP ports opened on THIS host computer to receive Mid-360 packets.
+  host_ports:
+    cmd: 56101
+    push: 56201
+    point: 56301
+    imu: 56401
+    log: 56501
+
+# -----------------------------------------------------------------------------
+# 4. MAP & TRAJECTORY EXPORT
+# -----------------------------------------------------------------------------
+export:
+  # Folder where saved maps (and auto-saved maps on stop/Ctrl+C) are written.
+  output_dir: "./maps"
+
+  # Default point cloud file format:
+  #   "ply_binary" : Fast, compact binary PLY (recommended; opens in CloudCompare/MeshLab)
+  #   "ply_ascii"  : Human-readable ASCII PLY (larger files)
+  #   "pcd_binary" : PCL binary PCD
+  #   "pcd_ascii"  : PCL ASCII PCD
+  #   "xyz"        : Plain whitespace-separated `x y z intensity` text
+  format: "ply_binary"
+
+  # Automatically save the accumulated 3D map when stopping or receiving SIGINT/SIGTERM.
+  auto_save_on_stop: true
+
+  # Also save the full 6-DoF SLAM trajectory (`*_pos_log.txt`: timestamp x y z qw qx qy qz).
+  save_trajectory: true
+
+  # If true, applies the `view.z_clip_*` Z-slice cut when exporting the point cloud.
+  apply_z_clip_on_export: false
+
+# -----------------------------------------------------------------------------
+# 5. TERMINAL & FILE LOGGING
+# -----------------------------------------------------------------------------
+logging:
+  # Directory where timestamped session logs (`livox_mapping_YYYY-MM-DD_HH-MM-SS.log`) are saved.
+  log_dir: "./logs"
+
+  # Minimum log verbosity printed to the terminal: "trace" | "debug" | "info" | "warn" | "error"
+  terminal_level: "info"
+
+  # Minimum log verbosity written to the session log file (keep "debug" for post-run diagnostics).
+  file_level: "debug"
+
+  # How often (seconds) headless mode logs a 1-line live telemetry summary (TELEM ...).
+  telemetry_interval_secs: 2.0
+
+  # Maximum number of log files retained in `log_dir` (oldest files are pruned automatically).
+  max_log_files: 20
+
+# -----------------------------------------------------------------------------
+# 6. ROS 2 HUMBLE NODE, TF2 FRAMES, RATES & TOPICS (native r2r / DDS)
+# -----------------------------------------------------------------------------
+ros2:
+  # Enable/disable the in-process ROS 2 DDS bridge (can also pass `--no-ros2` on CLI).
+  enabled: true
+
+  # ROS 2 node name (`ros2 node list` -> `/livox_mapping`).
+  node_name: "livox_mapping"
+
+  # Optional ROS 2 namespace (e.g. "/robot1" for multi-robot setups).
+  # Leave empty "" so the node is `/livox_mapping` and `~/` topics expand to `/livox_mapping/...`.
+  namespace: ""
+
+  # REP-105 TF2 coordinate frame names.
+  # Transform chain:  map --(loop closure)--> odom --(FAST-LIO2)--> base_link --(static)--> livox_frame
+  frames:
+    map: "map"
+    odom: "odom"
+    base_link: "base_link"
+    lidar: "livox_frame"
+    publish_tf: true                  # Broadcast dynamic `map -> odom -> base_link` on `/tf`
+    publish_static_extrinsic_tf: true # Broadcast latched `base_link -> livox_frame` on `/tf_static`
+
+  # Publishing rate controls (prevents DDS bandwidth saturation on slow networks/Wi-Fi).
+  rates:
+    map_cloud_hz: 1.0                 # Accumulated global map publish rate (Hz; 0.5–2.0 recommended)
+    status_hz: 2.0                    # DiagnosticArray + status_text publish rate (Hz)
+    publish_raw_cloud: false          # Also publish raw undistorted scan in `livox_frame` (extra bandwidth)
+
+  # Topic names (`~/` expands to `/<namespace>/<topic>` or `/<node_name>/<topic>`).
+  # Use a leading `/` to publish/subscribe on an absolute topic name.
+  topics:
+    # --- Published Data Topics ---
+    cloud_registered: "~/cloud_registered" # sensor_msgs/PointCloud2 (per-scan, in `map` frame)
+    cloud_raw: "~/cloud_raw"               # sensor_msgs/PointCloud2 (per-scan, in `livox_frame`)
+    map_cloud: "~/map_cloud"               # sensor_msgs/PointCloud2 (accumulated dense map, `map` frame)
+    imu: "~/imu"                           # sensor_msgs/Imu (200 Hz SI m/s^2 & rad/s, `livox_frame`)
+    odometry: "~/odometry"                 # nav_msgs/Odometry (10 Hz 6-DoF pose + velocity)
+    pose: "~/pose"                         # geometry_msgs/PoseStamped (10 Hz pose in `map` frame)
+    path: "~/path"                         # nav_msgs/Path (full optimized SLAM trajectory)
+    loop_closures: "~/loop_closures"       # visualization_msgs/MarkerArray (loop links for RViz2)
+    status: "~/status"                     # diagnostic_msgs/DiagnosticArray (structured health)
+    status_text: "~/status_text"           # std_msgs/String (JSON telemetry snapshot)
+    cmd_ack: "~/cmd/ack"                   # std_msgs/String (acknowledgment for every control command)
+
+    # --- Input Topics (only active when runtime.input_source == "ros2_topics") ---
+    in_cloud: "/livox/lidar"               # sensor_msgs/PointCloud2 (supports x/y/z + intensity + offset_time/time)
+    in_imu: "/livox/imu"                   # sensor_msgs/Imu (angular_velocity + linear_acceleration)
+
+    # --- Control Topics (subscribe to std_msgs/String to control everything via ROS 2) ---
+    # cmd_control values: start | stop | pause | resume | clear | optimize | clean_ghosts | relocalize | save | shutdown
+    cmd_control: "~/cmd/control"
+    # cmd_profile value : profile filename in `profiles/`, e.g. "indoor_high_detail.yaml"
+    cmd_profile: "~/cmd/profile"
+    # cmd_save_map value: "" (auto-timestamped in output_dir) or explicit path e.g. "/tmp/room.ply"
+    cmd_save_map: "~/cmd/save_map"
+    # cmd_mode value    : "mapping" | "preview" | "sim"
+    cmd_mode: "~/cmd/mode"
+    # cmd_param value   : YAML patch snippet, e.g. "lio.dense_map_voxel: 0.05" or "dynamic_filter.enabled: false"
+    cmd_param: "~/cmd/param"
+
+# -----------------------------------------------------------------------------
+# 7. OPTIONAL 3D GUI VIEWPORT PREFERENCES (used with `--gui` or `headless: false`)
+# -----------------------------------------------------------------------------
+view:
+  # Point coloring: "HeightTurbo" | "HeightViridis" | "Intensity" | "Distance" | "SolidCyan"
+  color_mode: "HeightTurbo"
+  point_size: 2.5          # Rendered point size in pixels (1.0–8.0)
+  color_z_min: -1.5        # Manual colormap Z min (m), used when auto_color_range is false
+  color_z_max: 4.0         # Manual colormap Z max (m), used when auto_color_range is false
+  auto_color_range: true   # Automatically adapt Z colormap bounds to the map
+  z_clip_enabled: false    # Live Z-slice cutter (hide ceilings/floors in viewport)
+  z_clip_min: -2.0         # Lower Z-slice cut (m)
+  z_clip_max: 2.5          # Upper Z-slice cut (m)
+  show_grid: true          # Render XY ground reference grid
+  show_axes: true          # Render RGB world origin axes
+  show_trajectory: true    # Render SLAM trajectory polyline
+  show_loop_closures: true # Render green loop-closure links
+  show_sensor_pose: true   # Render current LiDAR pose axes
+  follow_sensor: false     # Camera follows the moving sensor automatically
+  grid_extent: 25          # Half-width of the XY reference grid (meters)
+
+# -----------------------------------------------------------------------------
+# 8. BUILT-IN SIMULATOR OPTIONS (used when runtime.mode == "sim")
+# -----------------------------------------------------------------------------
+sim:
+  duration: 25.0           # Total synthetic walk duration (seconds)
+  radius: 5.0              # Closed-loop orbit radius (meters)
+  omega: 0.25              # Angular velocity around orbit (rad/s)
+  height: 1.2              # Simulated sensor height above floor (meters)
+  points_per_scan: 1800    # Synthetic LiDAR points generated per 10 Hz scan
+  realtime_pacing: true    # true = 10 Hz wall-clock pacing; false = run as fast as CPU allows

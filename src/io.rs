@@ -267,6 +267,7 @@ pub fn export_trajectory(path: &Path, poses: &[PoseSample]) -> Result<usize, Str
 }
 
 /// Load a `.pcd`, `.ply`, or `.xyz` file back into the 3D viewport.
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub fn load_map(path: &Path) -> Result<Vec<PointGpu>, String> {
     let ext = path
         .extension()
@@ -283,6 +284,7 @@ pub fn load_map(path: &Path) -> Result<Vec<PointGpu>, String> {
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 enum ScalarKind {
     I8,
@@ -297,6 +299,7 @@ enum ScalarKind {
     F64,
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 impl ScalarKind {
     fn byte_size(self) -> usize {
         match self {
@@ -384,6 +387,7 @@ impl ScalarKind {
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn load_xyz(path: &Path) -> Result<Vec<PointGpu>, String> {
     let f = File::open(path).map_err(|e| format!("Open error: {e}"))?;
     let reader = BufReader::new(f);
@@ -412,6 +416,7 @@ fn load_xyz(path: &Path) -> Result<Vec<PointGpu>, String> {
     Ok(pts)
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn load_pcd(path: &Path) -> Result<Vec<PointGpu>, String> {
     let f = File::open(path).map_err(|e| format!("Open error: {e}"))?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -613,6 +618,7 @@ fn load_pcd(path: &Path) -> Result<Vec<PointGpu>, String> {
     }
 }
 
+#[cfg_attr(not(feature = "gui"), allow(dead_code))]
 fn load_ply(path: &Path) -> Result<Vec<PointGpu>, String> {
     let f = File::open(path).map_err(|e| format!("Open error: {e}"))?;
     let file_len = f.metadata().map(|m| m.len()).unwrap_or(0);

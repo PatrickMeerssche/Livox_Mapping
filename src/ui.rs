@@ -1,4 +1,5 @@
 use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 
@@ -6,6 +7,7 @@ use crate::config::{detect_local_ipv4s, AppConfig, ColorMode, MapFormat};
 use crate::engine::{MappingEngine, SessionMode, TrackingHealth};
 use crate::io::{export_map, export_trajectory, load_map, quat_to_euler_deg, PointGpu};
 use crate::renderer::{make_paint_callback, Camera3D, VulkanPointCloudRenderer};
+use crate::ros2_bridge::Ros2Bridge;
 
 enum IoTaskResult {
     Saved {
@@ -32,18 +34,22 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(148, 163, 184);
 pub struct LivoxMappingApp {
     cfg: AppConfig,
     engine: MappingEngine,
+    ros2: Ros2Bridge,
     camera: Camera3D,
     gpu_info: String,
     local_ips: Vec<(String, String)>,
+    available_profiles: Vec<String>,
+    new_profile_name: String,
     show_left_panel: bool,
     show_logs: bool,
-    toast_msg: Option<(String, Color32, std::time::Instant)>,
+    toast_msg: Option<(String, Color32, Instant)>,
     io_rx: Option<mpsc::Receiver<IoTaskResult>>,
     io_busy_label: Option<String>,
+    last_ros_status: Instant,
 }
 
 impl LivoxMappingApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, ros2: Ros2Bridge) -> Self {
         apply_zed_dark_theme(&cc.egui_ctx);
         let render_state = cc
             .wgpu_render_state
@@ -64,32 +70,45 @@ impl LivoxMappingApp {
             .callback_resources
             .insert(renderer);
 
-        let cfg = AppConfig::load_or_default();
-        let engine = MappingEngine::new();
-        engine.update_live_export(&cfg.export, &cfg.view);
+        let available_profiles = cfg.list_available_profiles();
+        let mut engine = MappingEngine::new(ros2.handle.clone());
+        engine.update_live_export(&cfg);
         if let Ok(mut s) = engine.shared.lock() {
             s.push_log(format!(
                 "3D GPU Renderer: {gpu_info} ({msaa}x MSAA, Depth32Float)"
             ));
+            s.push_log(format!(
+                "Loaded config '{}' + profile '{}' ({})",
+                cfg.config_path.display(),
+                cfg.env.profile,
+                cfg.profile.name
+            ));
+        }
+        if cfg.env.runtime.auto_start {
+            engine.start_configured_mode(cfg.clone());
         }
         let local_ips = detect_local_ipv4s();
 
         Self {
             cfg,
             engine,
+            ros2,
             camera: Camera3D::default(),
             gpu_info,
             local_ips,
+            available_profiles,
+            new_profile_name: String::new(),
             show_left_panel: true,
             show_logs: true,
             toast_msg: None,
             io_rx: None,
             io_busy_label: None,
+            last_ros_status: Instant::now(),
         }
     }
 
     fn set_toast(&mut self, msg: impl Into<String>, color: Color32) {
-        self.toast_msg = Some((msg.into(), color, std::time::Instant::now()));
+        self.toast_msg = Some((msg.into(), color, Instant::now()));
     }
 
     fn save_map_interactive(&mut self) {
@@ -106,41 +125,26 @@ impl LivoxMappingApp {
             return;
         }
         let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-        let default_name = format!("livox_map_{ts}.{}", self.cfg.export.format.extension());
+        let default_name = format!("livox_map_{ts}.{}", self.cfg.env.export.format.extension());
         let file = rfd::FileDialog::new()
             .set_title("Save 3D Point Cloud Map")
-            .set_directory(&self.cfg.export.output_dir)
+            .set_directory(self.cfg.output_dir_path())
             .set_file_name(&default_name)
             .add_filter("Point Cloud", &["ply", "pcd", "xyz"])
             .save_file();
 
         if let Some(path) = file {
-            let fmt = match path
-                .extension()
-                .and_then(|s| s.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .as_deref()
-            {
-                Some("pcd") => match self.cfg.export.format {
-                    MapFormat::PcdBinary => MapFormat::PcdBinary,
-                    _ => MapFormat::PcdAscii,
-                },
-                Some("ply") => match self.cfg.export.format {
-                    MapFormat::PlyAscii => MapFormat::PlyAscii,
-                    _ => MapFormat::PlyBinary,
-                },
-                Some("xyz") => MapFormat::Xyz,
-                _ => self.cfg.export.format,
-            };
-            let z_clip = if self.cfg.export.apply_z_clip_on_export && self.cfg.view.z_clip_enabled {
-                Some((
-                    self.cfg.view.z_clip_min.min(self.cfg.view.z_clip_max),
-                    self.cfg.view.z_clip_max.max(self.cfg.view.z_clip_min),
-                ))
-            } else {
-                None
-            };
-            let save_traj = self.cfg.export.save_trajectory;
+            let fmt = MapFormat::from_path_ext(&path, self.cfg.env.export.format);
+            let z_clip =
+                if self.cfg.env.export.apply_z_clip_on_export && self.cfg.env.view.z_clip_enabled {
+                    Some((
+                        self.cfg.env.view.z_clip_min.min(self.cfg.env.view.z_clip_max),
+                        self.cfg.env.view.z_clip_max.max(self.cfg.env.view.z_clip_min),
+                    ))
+                } else {
+                    None
+                };
+            let save_traj = self.cfg.env.export.save_trajectory;
             let (tx, rx) = mpsc::channel();
             self.io_rx = Some(rx);
             self.io_busy_label = Some("Saving map...".to_string());
@@ -179,7 +183,7 @@ impl LivoxMappingApp {
         }
         let file = rfd::FileDialog::new()
             .set_title("Open 3D Point Cloud (.pcd / .ply / .xyz)")
-            .set_directory(&self.cfg.export.output_dir)
+            .set_directory(self.cfg.output_dir_path())
             .add_filter("Point Clouds", &["ply", "pcd", "xyz", "txt"])
             .pick_file();
         if let Some(path) = file {
@@ -231,8 +235,10 @@ impl LivoxMappingApp {
 
 impl eframe::App for LivoxMappingApp {
     fn on_exit(&mut self) {
-        let _ = self.cfg.save_to(&AppConfig::default_settings_path());
+        // Do NOT auto-overwrite config.yaml on exit: temporary CLI overrides (--gui, --mode,
+        // --profile) should not mutate the user's commented YAML file. Use the Save Config button.
         self.engine.stop();
+        self.ros2.shutdown();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -241,7 +247,31 @@ impl eframe::App for LivoxMappingApp {
         let paused = self.engine.is_paused();
 
         // Keep live export & Z-clip settings synced with worker thread so edits mid-session take effect on Stop
-        self.engine.update_live_export(&self.cfg.export, &self.cfg.view);
+        self.engine.update_live_export(&self.cfg);
+
+        // Drain ROS 2 topic/service commands live even in GUI mode
+        while let Ok(cmd) = self.ros2.cmd_rx.try_recv() {
+            let (should_exit, ack) = self.engine.dispatch_control_command(&mut self.cfg, cmd);
+            let col = if ack.starts_with("err:") {
+                ACCENT_RED
+            } else {
+                ACCENT_CYAN
+            };
+            self.available_profiles = self.cfg.list_available_profiles();
+            self.set_toast(format!("ROS 2: {ack}"), col);
+            if should_exit {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+
+        // Publish periodic ROS 2 status
+        let status_dt = Duration::from_secs_f64(
+            (1.0 / self.cfg.env.ros2.rates.status_hz.clamp(0.2, 10.0)).max(0.1),
+        );
+        if self.last_ros_status.elapsed() >= status_dt {
+            self.last_ros_status = Instant::now();
+            self.engine.publish_ros2_status(&self.cfg.env.profile);
+        }
 
         // Poll background file save/load task without blocking the UI thread
         if let Some(rx) = &self.io_rx {
@@ -293,9 +323,11 @@ impl eframe::App for LivoxMappingApp {
             }
         }
 
-        // Keep redrawing smoothly while running or background I/O is active
+        // Keep redrawing smoothly while running, ROS 2 active, or background I/O is active
         if running || self.io_rx.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.ros2.handle.is_enabled() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
 
         // Snapshot lightweight UI state
@@ -311,7 +343,7 @@ impl eframe::App for LivoxMappingApp {
         };
 
         // Follow sensor camera if enabled
-        if self.cfg.view.follow_sensor && running && mode != SessionMode::LivePreview {
+        if self.cfg.env.view.follow_sensor && running && mode != SessionMode::LivePreview {
             self.camera.target = [
                 tel.pos[0] as f32,
                 tel.pos[1] as f32,
@@ -391,10 +423,10 @@ impl eframe::App for LivoxMappingApp {
                         .min_size(Vec2::new(136.0, 32.0));
                         if ui
                             .add(start_btn)
-                            .on_hover_text("Connect to Livox Mid-360 via SDK2 and start real-time FAST-LIO2 3D mapping")
+                            .on_hover_text("Connect to Livox Mid-360 via SDK2 (or ROS 2 topics) and start FAST-LIO2 3D mapping")
                             .clicked()
                         {
-                            let _ = self.cfg.save_to(&AppConfig::default_settings_path());
+                            let _ = self.cfg.save_env();
                             self.engine.start_live_mapping(self.cfg.clone());
                         }
 
@@ -545,9 +577,12 @@ impl eframe::App for LivoxMappingApp {
                             );
                         } else {
                             ui.label(
-                                RichText::new(format!("Host IP: {}", self.cfg.livox.host_ip))
-                                    .size(12.0)
-                                    .color(TEXT_MUTED),
+                                RichText::new(format!(
+                                    "Profile: {}  |  Host IP: {}",
+                                    self.cfg.env.profile, self.cfg.env.network.host_ip
+                                ))
+                                .size(12.0)
+                                .color(TEXT_MUTED),
                             );
                         }
                     });
@@ -654,54 +689,97 @@ impl eframe::App for LivoxMappingApp {
                 )
                 .show(ctx, |ui| {
                     egui::ScrollArea::vertical().show(ui, |ui| {
-                        // 1. QUICK PRESETS
+                        // 1. YAML PROFILES (`profiles/*.yaml` + `config.yaml`)
                         egui::CollapsingHeader::new(
-                            RichText::new("⚡ Quality Presets & Profiles").strong().size(13.5),
+                            RichText::new("⚡ YAML Profiles & Config").strong().size(13.5),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
                             ui.add_enabled_ui(!running, |ui| {
-                                ui.horizontal_wrapped(|ui| {
-                                    if ui
-                                        .button("Indoor High Detail")
-                                        .on_hover_text("Tracking: 20 cm ikd-Tree | Output Map: 4 cm dense, blind 0.65 m")
-                                        .clicked()
-                                    {
-                                        self.cfg.lio.apply_indoor_high_detail();
-                                        self.set_toast("Preset: Indoor High Detail (4 cm map, 20 cm tracking)", ACCENT_CYAN);
+                                ui.horizontal(|ui| {
+                                    ui.label("Profile:");
+                                    let mut selected = self.cfg.env.profile.clone();
+                                    egui::ComboBox::from_id_salt("profile_yaml_cb")
+                                        .selected_text(&selected)
+                                        .width(175.0)
+                                        .show_ui(ui, |ui| {
+                                            for name in &self.available_profiles {
+                                                ui.selectable_value(&mut selected, name.clone(), name);
+                                            }
+                                        });
+                                    if selected != self.cfg.env.profile {
+                                        match self.cfg.reload_profile(&selected) {
+                                            Ok(_) => {
+                                                let _ = self.cfg.save_env();
+                                                self.set_toast(
+                                                    format!("Loaded profile '{}'", self.cfg.env.profile),
+                                                    ACCENT_CYAN,
+                                                );
+                                            }
+                                            Err(e) => self.set_toast(e, ACCENT_RED),
+                                        }
                                     }
                                     if ui
-                                        .button("Balanced Mid-360")
-                                        .on_hover_text("Tracking: 30 cm ikd-Tree | Output Map: 8 cm dense, blind 0.80 m")
+                                        .small_button("↻")
+                                        .on_hover_text("Rescan profiles/ folder")
                                         .clicked()
                                     {
-                                        self.cfg.lio.apply_balanced_mid360();
-                                        self.set_toast("Preset: Balanced Mid-360 (8 cm map, 30 cm tracking)", ACCENT_CYAN);
-                                    }
-                                    if ui
-                                        .button("Outdoor Fast")
-                                        .on_hover_text("Tracking: 50 cm ikd-Tree | Output Map: 15 cm dense, 200 m range")
-                                        .clicked()
-                                    {
-                                        self.cfg.lio.apply_outdoor_fast();
-                                        self.set_toast("Preset: Outdoor Fast (15 cm map, 50 cm tracking)", ACCENT_CYAN);
+                                        self.available_profiles = self.cfg.list_available_profiles();
                                     }
                                 });
+                                if !self.cfg.profile.description.is_empty() {
+                                    ui.label(
+                                        RichText::new(&self.cfg.profile.description)
+                                            .size(11.0)
+                                            .color(TEXT_MUTED),
+                                    );
+                                }
                             });
                             ui.add_space(4.0);
-                            ui.horizontal(|ui| {
-                                if ui.button("Save Settings").clicked() {
-                                    match self.cfg.save_to(&AppConfig::default_settings_path()) {
-                                        Ok(()) => self.set_toast("Saved app settings.", ACCENT_GREEN),
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Save config.yaml").clicked() {
+                                    match self.cfg.save_env() {
+                                        Ok(()) => self.set_toast("Saved config.yaml", ACCENT_GREEN),
                                         Err(e) => self.set_toast(format!("Save error: {e}"), ACCENT_RED),
                                     }
                                 }
+                                if ui.button("Save Profile").clicked() {
+                                    match self.cfg.save_profile(None) {
+                                        Ok(p) => self.set_toast(
+                                            format!("Saved profile {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                                            ACCENT_GREEN,
+                                        ),
+                                        Err(e) => self.set_toast(format!("Save error: {e}"), ACCENT_RED),
+                                    }
+                                }
+                            });
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.new_profile_name)
+                                        .hint_text("new_profile.yaml")
+                                        .desired_width(155.0),
+                                );
                                 if ui
-                                    .add_enabled(!running, egui::Button::new("Reset Defaults"))
+                                    .add_enabled(
+                                        !self.new_profile_name.trim().is_empty(),
+                                        egui::Button::new("Save As"),
+                                    )
                                     .clicked()
                                 {
-                                    self.cfg = AppConfig::default();
-                                    self.set_toast("Restored default Mid-360 settings.", ACCENT_AMBER);
+                                    let target = self.new_profile_name.clone();
+                                    match self.cfg.save_profile(Some(&target)) {
+                                        Ok(p) => {
+                                            self.available_profiles = self.cfg.list_available_profiles();
+                                            self.new_profile_name.clear();
+                                            let _ = self.cfg.save_env();
+                                            self.set_toast(
+                                                format!("Created profile {}", p.file_name().unwrap_or_default().to_string_lossy()),
+                                                ACCENT_GREEN,
+                                            );
+                                        }
+                                        Err(e) => self.set_toast(e, ACCENT_RED),
+                                    }
                                 }
                             });
                         });
@@ -710,7 +788,7 @@ impl eframe::App for LivoxMappingApp {
 
                         // 2. LIVOX-SDK2 NETWORK & DEVICE CONFIG
                         egui::CollapsingHeader::new(
-                            RichText::new("📡 Livox-SDK2 Network & Device").strong().size(13.5),
+                            RichText::new("📡 Livox-SDK2 Network & Sensor").strong().size(13.5),
                         )
                         .default_open(true)
                         .show(ui, |ui| {
@@ -722,7 +800,7 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Host IP (PC Ethernet):");
                                         ui.horizontal(|ui| {
                                             ui.add(
-                                                egui::TextEdit::singleline(&mut self.cfg.livox.host_ip)
+                                                egui::TextEdit::singleline(&mut self.cfg.env.network.host_ip)
                                                     .desired_width(115.0),
                                             );
                                             if ui.small_button("↻").on_hover_text("Refresh local IPs").clicked() {
@@ -740,12 +818,12 @@ impl eframe::App for LivoxMappingApp {
                                                     for (iface, ip) in &self.local_ips {
                                                         if ui
                                                             .selectable_label(
-                                                                self.cfg.livox.host_ip == *ip,
+                                                                self.cfg.env.network.host_ip == *ip,
                                                                 format!("{iface}: {ip}"),
                                                             )
                                                             .clicked()
                                                         {
-                                                            self.cfg.livox.host_ip = ip.clone();
+                                                            self.cfg.env.network.host_ip = ip.clone();
                                                         }
                                                     }
                                                 });
@@ -754,14 +832,14 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Multicast IP:");
                                         ui.add(
-                                            egui::TextEdit::singleline(&mut self.cfg.livox.multicast_ip)
+                                            egui::TextEdit::singleline(&mut self.cfg.env.network.multicast_ip)
                                                 .desired_width(135.0),
                                         );
                                         ui.end_row();
 
                                         ui.label("Scan Frame Period (ms):");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.livox.scan_period_ms)
+                                            egui::DragValue::new(&mut self.cfg.profile.sensor.scan_period_ms)
                                                 .range(20.0..=500.0)
                                                 .speed(2.0)
                                                 .suffix(" ms"),
@@ -770,59 +848,37 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("IMU Accel Units:");
                                         ui.checkbox(
-                                            &mut self.cfg.livox.acc_in_g,
+                                            &mut self.cfg.profile.sensor.acc_in_g,
                                             "Convert g → m/s² (Mid-360 default)",
                                         );
                                         ui.end_row();
 
                                         ui.label("Hardware Clock Sync:")
-                                            .on_hover_text("Use Mid-360 internal nanosecond timestamps for exact LiDAR↔IMU undistortion (highly recommended)");
+                                            .on_hover_text("Use Mid-360 internal nanosecond timestamps for exact LiDAR↔IMU undistortion");
                                         ui.checkbox(
-                                            &mut self.cfg.livox.use_hardware_timestamps,
+                                            &mut self.cfg.profile.sensor.use_hardware_timestamps,
                                             "Mid-360 HW ns timestamps",
                                         );
                                         ui.end_row();
 
                                         ui.label("Noise / Fly-Point Filter:")
-                                            .on_hover_text("Discard Mid-360 spatial & atmosphere noise tags before SLAM");
+                                            .on_hover_text("Discard Mid-360 spatial, atmosphere & low-confidence tags (0x3F)");
                                         ui.checkbox(
-                                            &mut self.cfg.livox.strict_tag_filter,
+                                            &mut self.cfg.profile.sensor.strict_tag_filter,
                                             "Strict Mid-360 tag filter",
                                         );
                                         ui.end_row();
 
                                         ui.label("Auto-Stop Timer:");
                                         ui.horizontal(|ui| {
-                                            ui.checkbox(&mut self.cfg.livox.auto_stop_enabled, "");
+                                            ui.checkbox(&mut self.cfg.profile.sensor.auto_stop_enabled, "");
                                             ui.add_enabled(
-                                                self.cfg.livox.auto_stop_enabled,
-                                                egui::DragValue::new(&mut self.cfg.livox.auto_stop_secs)
+                                                self.cfg.profile.sensor.auto_stop_enabled,
+                                                egui::DragValue::new(&mut self.cfg.profile.sensor.auto_stop_secs)
                                                     .range(5.0..=3600.0)
                                                     .speed(1.0)
                                                     .suffix(" s"),
                                             );
-                                        });
-                                        ui.end_row();
-
-                                        ui.label("SDK2 JSON Path:");
-                                        ui.horizontal(|ui| {
-                                            ui.add(
-                                                egui::TextEdit::singleline(
-                                                    &mut self.cfg.livox.config_json_path,
-                                                )
-                                                .desired_width(130.0),
-                                            );
-                                            if ui.small_button("…").on_hover_text("Load existing mid360_config.json").clicked() {
-                                                if let Some(p) = rfd::FileDialog::new()
-                                                    .add_filter("JSON", &["json"])
-                                                    .pick_file()
-                                                {
-                                                    match self.cfg.livox.load_from_sdk2_json(&p) {
-                                                        Ok(()) => self.set_toast("Loaded SDK2 JSON config.", ACCENT_GREEN),
-                                                        Err(e) => self.set_toast(e, ACCENT_RED),
-                                                    }
-                                                }
-                                            }
                                         });
                                         ui.end_row();
                                     });
@@ -840,41 +896,31 @@ impl eframe::App for LivoxMappingApp {
                                                 ui.end_row();
 
                                                 ui.label("Cmd:");
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.lidar_cmd_port));
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.host_cmd_port));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.lidar_ports.cmd));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.host_ports.cmd));
                                                 ui.end_row();
 
                                                 ui.label("Push:");
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.lidar_push_port));
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.host_push_port));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.lidar_ports.push));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.host_ports.push));
                                                 ui.end_row();
 
                                                 ui.label("Point:");
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.lidar_point_port));
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.host_point_port));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.lidar_ports.point));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.host_ports.point));
                                                 ui.end_row();
 
                                                 ui.label("IMU:");
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.lidar_imu_port));
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.host_imu_port));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.lidar_ports.imu));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.host_ports.imu));
                                                 ui.end_row();
 
                                                 ui.label("Log:");
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.lidar_log_port));
-                                                ui.add(egui::DragValue::new(&mut self.cfg.livox.host_log_port));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.lidar_ports.log));
+                                                ui.add(egui::DragValue::new(&mut self.cfg.env.network.host_ports.log));
                                                 ui.end_row();
                                             });
                                     });
-
-                                if ui
-                                    .small_button("Write mid360_config.json Now")
-                                    .clicked()
-                                {
-                                    match self.cfg.livox.write_sdk2_json() {
-                                        Ok(p) => self.set_toast(format!("Wrote {}", p.display()), ACCENT_GREEN),
-                                        Err(e) => self.set_toast(e, ACCENT_RED),
-                                    }
-                                }
                             });
                         });
 
@@ -894,16 +940,16 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Dense Output Map:")
                                             .on_hover_text("Accumulate a high-density map separately from the ikd-Tree so tracking stays stable while the saved map stays sharp");
                                         ui.checkbox(
-                                            &mut self.cfg.lio.use_dense_map,
+                                            &mut self.cfg.profile.lio.use_dense_map,
                                             "Decoupled high-res map",
                                         );
                                         ui.end_row();
 
-                                        if self.cfg.lio.use_dense_map {
+                                        if self.cfg.profile.lio.use_dense_map {
                                             ui.label("Output Map Voxel (m):")
                                                 .on_hover_text("Resolution of the displayed & saved 3D map (0.04 indoor, 0.08 balanced, 0.15 outdoor)");
                                             ui.add(
-                                                egui::Slider::new(&mut self.cfg.lio.dense_map_voxel, 0.02..=0.50)
+                                                egui::Slider::new(&mut self.cfg.profile.lio.dense_map_voxel, 0.02..=0.50)
                                                     .fixed_decimals(2)
                                                     .suffix(" m"),
                                             );
@@ -913,7 +959,7 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Tracking Map Voxel:")
                                             .on_hover_text("ikd-Tree voxel size for SLAM plane fitting. Keep >= 0.20 m so Mid-360 2cm noise doesn't corrupt plane normals");
                                         ui.add(
-                                            egui::Slider::new(&mut self.cfg.lio.filter_size_map, 0.10..=1.0)
+                                            egui::Slider::new(&mut self.cfg.profile.lio.filter_size_map, 0.10..=1.0)
                                                 .fixed_decimals(2)
                                                 .suffix(" m"),
                                         );
@@ -922,7 +968,7 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Scan Surface Voxel:")
                                             .on_hover_text("Per-frame voxel downsampling for odometry registration (recommended 0.20-0.50 m)");
                                         ui.add(
-                                            egui::Slider::new(&mut self.cfg.lio.filter_size_surf, 0.10..=1.0)
+                                            egui::Slider::new(&mut self.cfg.profile.lio.filter_size_surf, 0.10..=1.0)
                                                 .fixed_decimals(2)
                                                 .suffix(" m"),
                                         );
@@ -931,20 +977,20 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Divergence Guard:")
                                             .on_hover_text("Skip adding frames with high residuals or sudden pose jumps into the dense map");
                                         ui.checkbox(
-                                            &mut self.cfg.lio.divergence_guard,
+                                            &mut self.cfg.profile.lio.divergence_guard,
                                             "Protect map from bad frames",
                                         );
                                         ui.end_row();
 
                                         ui.label("Point Filter (keep 1/N):")
                                             .on_hover_text("1 = keep all points, 2-3 = recommended for real-time Mid-360");
-                                        ui.add(egui::Slider::new(&mut self.cfg.lio.point_filter_num, 1..=8));
+                                        ui.add(egui::Slider::new(&mut self.cfg.profile.lio.point_filter_num, 1..=8));
                                         ui.end_row();
 
                                         ui.label("Blind Zone Min Range:")
                                             .on_hover_text("Discard points closer than this radius (keep >= 0.7 m when handheld so your body doesn't corrupt tracking)");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.blind)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.blind)
                                                 .range(0.01..=10.0)
                                                 .speed(0.05)
                                                 .suffix(" m"),
@@ -953,7 +999,7 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Detection Range (m):");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.det_range)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.det_range)
                                                 .range(10.0..=400.0)
                                                 .speed(2.0)
                                                 .suffix(" m"),
@@ -963,7 +1009,7 @@ impl eframe::App for LivoxMappingApp {
                                         ui.label("Local Map Cube (m):")
                                             .on_hover_text("Auto-clamped to >= 3.5x Detection Range to prevent sliding-box wipes");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.cube_len)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.cube_len)
                                                 .range(100.0..=3000.0)
                                                 .speed(25.0)
                                                 .suffix(" m"),
@@ -993,16 +1039,16 @@ impl eframe::App for LivoxMappingApp {
                         .show(ui, |ui| {
                             ui.add_enabled_ui(!running, |ui| {
                                 ui.checkbox(
-                                    &mut self.cfg.slam.enabled,
+                                    &mut self.cfg.profile.slam.enabled,
                                     "Enable Keyframe SLAM Backend",
                                 );
-                                ui.add_enabled_ui(self.cfg.slam.enabled, |ui| {
+                                ui.add_enabled_ui(self.cfg.profile.slam.enabled, |ui| {
                                     ui.checkbox(
-                                        &mut self.cfg.slam.loop_closure_enabled,
+                                        &mut self.cfg.profile.slam.loop_closure_enabled,
                                         "Live Loop Closure + Pose-Graph Opt",
                                     );
                                     ui.checkbox(
-                                        &mut self.cfg.slam.auto_relocalize,
+                                        &mut self.cfg.profile.slam.auto_relocalize,
                                         "Auto-Relocalize on Lost Tracking / Drop",
                                     );
                                     egui::Grid::new("slam_backend_grid")
@@ -1012,13 +1058,13 @@ impl eframe::App for LivoxMappingApp {
                                             ui.label("Keyframe Dist / Angle:");
                                             ui.horizontal(|ui| {
                                                 ui.add(
-                                                    egui::DragValue::new(&mut self.cfg.slam.keyframe_dist_m)
+                                                    egui::DragValue::new(&mut self.cfg.profile.slam.keyframe_dist_m)
                                                         .range(0.15..=5.0)
                                                         .speed(0.05)
                                                         .suffix(" m"),
                                                 );
                                                 ui.add(
-                                                    egui::DragValue::new(&mut self.cfg.slam.keyframe_angle_deg)
+                                                    egui::DragValue::new(&mut self.cfg.profile.slam.keyframe_angle_deg)
                                                         .range(5.0..=60.0)
                                                         .speed(1.0)
                                                         .suffix("°"),
@@ -1028,18 +1074,18 @@ impl eframe::App for LivoxMappingApp {
 
                                             ui.label("Loop Search Radius:");
                                             ui.add(
-                                                egui::Slider::new(&mut self.cfg.slam.loop_search_radius_m, 2.0..=25.0)
+                                                egui::Slider::new(&mut self.cfg.profile.slam.loop_search_radius_m, 2.0..=25.0)
                                                     .suffix(" m"),
                                             );
                                             ui.end_row();
 
                                             ui.label("Min Keyframe Gap:");
-                                            ui.add(egui::Slider::new(&mut self.cfg.slam.loop_min_kf_gap, 8..=60));
+                                            ui.add(egui::Slider::new(&mut self.cfg.profile.slam.loop_min_kf_gap, 8..=60));
                                             ui.end_row();
 
                                             ui.label("Max ICP RMSE (m):");
                                             ui.add(
-                                                egui::DragValue::new(&mut self.cfg.slam.loop_max_icp_rmse)
+                                                egui::DragValue::new(&mut self.cfg.profile.slam.loop_max_icp_rmse)
                                                     .range(0.02..=0.25)
                                                     .speed(0.005)
                                                     .fixed_decimals(3)
@@ -1049,7 +1095,7 @@ impl eframe::App for LivoxMappingApp {
 
                                             ui.label("Min ICP Fitness:");
                                             ui.add(
-                                                egui::Slider::new(&mut self.cfg.slam.loop_min_fitness, 0.25..=0.85)
+                                                egui::Slider::new(&mut self.cfg.profile.slam.loop_min_fitness, 0.25..=0.85)
                                                     .fixed_decimals(2),
                                             );
                                             ui.end_row();
@@ -1070,13 +1116,13 @@ impl eframe::App for LivoxMappingApp {
                         .show(ui, |ui| {
                             ui.add_enabled_ui(!running, |ui| {
                                 ui.checkbox(
-                                    &mut self.cfg.dynamic_filter.enabled,
+                                    &mut self.cfg.profile.dynamic_filter.enabled,
                                     "Auto-erase moving people/objects",
                                 )
                                 .on_hover_text("Erases ghost smears when later scans see empty space behind them");
-                                ui.add_enabled_ui(self.cfg.dynamic_filter.enabled, |ui| {
+                                ui.add_enabled_ui(self.cfg.profile.dynamic_filter.enabled, |ui| {
                                     ui.checkbox(
-                                        &mut self.cfg.dynamic_filter.live_carving,
+                                        &mut self.cfg.profile.dynamic_filter.live_carving,
                                         "Real-time live carving while mapping",
                                     );
                                     egui::Grid::new("dyn_clean_grid")
@@ -1086,7 +1132,7 @@ impl eframe::App for LivoxMappingApp {
                                             ui.label("Clear Obs Needed:")
                                                 .on_hover_text("Separate frames that must see through a voxel before erasing it");
                                             ui.add(egui::Slider::new(
-                                                &mut self.cfg.dynamic_filter.min_clear_obs,
+                                                &mut self.cfg.profile.dynamic_filter.min_clear_obs,
                                                 1..=12,
                                             ));
                                             ui.end_row();
@@ -1095,7 +1141,7 @@ impl eframe::App for LivoxMappingApp {
                                                 .on_hover_text("Erase when pass-through rays >= hits * ratio (lower = more aggressive)");
                                             ui.add(
                                                 egui::Slider::new(
-                                                    &mut self.cfg.dynamic_filter.clear_ratio,
+                                                    &mut self.cfg.profile.dynamic_filter.clear_ratio,
                                                     0.5..=4.0,
                                                 )
                                                 .fixed_decimals(1),
@@ -1106,7 +1152,7 @@ impl eframe::App for LivoxMappingApp {
                                                 .on_hover_text("Maximum distance (m) along rays to carve ghosts");
                                             ui.add(
                                                 egui::Slider::new(
-                                                    &mut self.cfg.dynamic_filter.max_carve_range_m,
+                                                    &mut self.cfg.profile.dynamic_filter.max_carve_range_m,
                                                     3.0..=40.0,
                                                 )
                                                 .suffix(" m"),
@@ -1117,7 +1163,7 @@ impl eframe::App for LivoxMappingApp {
                                                 .on_hover_text("Stop carving this far before wall hits so static walls are never damaged");
                                             ui.add(
                                                 egui::Slider::new(
-                                                    &mut self.cfg.dynamic_filter.stop_margin_m,
+                                                    &mut self.cfg.profile.dynamic_filter.stop_margin_m,
                                                     0.15..=0.80,
                                                 )
                                                 .fixed_decimals(2)
@@ -1127,7 +1173,7 @@ impl eframe::App for LivoxMappingApp {
 
                                             ui.label("Carve Rays / Frame:");
                                             ui.add(egui::Slider::new(
-                                                &mut self.cfg.dynamic_filter.rays_per_frame,
+                                                &mut self.cfg.profile.dynamic_filter.rays_per_frame,
                                                 200..=3000,
                                             ));
                                             ui.end_row();
@@ -1150,12 +1196,12 @@ impl eframe::App for LivoxMappingApp {
                                     .spacing([8.0, 5.0])
                                     .show(ui, |ui| {
                                         ui.label("IEKF Max Iterations:");
-                                        ui.add(egui::Slider::new(&mut self.cfg.lio.max_iteration, 1..=10));
+                                        ui.add(egui::Slider::new(&mut self.cfg.profile.lio.max_iteration, 1..=10));
                                         ui.end_row();
 
                                         ui.label("Gyro Cov:");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.gyr_cov)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.gyr_cov)
                                                 .range(1e-5..=10.0)
                                                 .speed(0.005)
                                                 .fixed_decimals(4),
@@ -1164,7 +1210,7 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Accel Cov:");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.acc_cov)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.acc_cov)
                                                 .range(1e-5..=10.0)
                                                 .speed(0.005)
                                                 .fixed_decimals(4),
@@ -1173,7 +1219,7 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Gyro Bias Cov:");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.b_gyr_cov)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.b_gyr_cov)
                                                 .range(1e-7..=1.0)
                                                 .speed(0.00005)
                                                 .fixed_decimals(6),
@@ -1182,7 +1228,7 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Accel Bias Cov:");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.b_acc_cov)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.b_acc_cov)
                                                 .range(1e-7..=1.0)
                                                 .speed(0.00005)
                                                 .fixed_decimals(6),
@@ -1191,13 +1237,13 @@ impl eframe::App for LivoxMappingApp {
 
                                         ui.label("Online Extrinsic Est:")
                                             .on_hover_text("Keep OFF for Mid-360's rigid built-in IMU to prevent extrinsic drift");
-                                        ui.checkbox(&mut self.cfg.lio.extrinsic_est_en, "Off for Mid-360 (recommended)");
+                                        ui.checkbox(&mut self.cfg.profile.lio.extrinsic_est_en, "Off for Mid-360 (recommended)");
                                         ui.end_row();
 
                                         ui.label("IMU Time Offset (s):")
                                             .on_hover_text("Fixed offset subtracted from IMU timestamps relative to LiDAR");
                                         ui.add(
-                                            egui::DragValue::new(&mut self.cfg.lio.time_offset_lidar_to_imu)
+                                            egui::DragValue::new(&mut self.cfg.profile.lio.time_offset_lidar_to_imu)
                                                 .speed(0.001)
                                                 .fixed_decimals(4)
                                                 .suffix(" s"),
@@ -1209,14 +1255,14 @@ impl eframe::App for LivoxMappingApp {
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new("Extrinsic T (m):").strong());
                                     if ui.small_button("Mid-360 Factory").clicked() {
-                                        self.cfg.lio.set_mid360_factory_extrinsics();
+                                        self.cfg.profile.lio.set_mid360_factory_extrinsics();
                                     }
                                     if ui.small_button("Identity").clicked() {
-                                        self.cfg.lio.set_identity_extrinsics();
+                                        self.cfg.profile.lio.set_identity_extrinsics();
                                     }
                                 });
                                 ui.horizontal(|ui| {
-                                    for (lbl, v) in ["X", "Y", "Z"].iter().zip(self.cfg.lio.extrinsic_t.iter_mut()) {
+                                    for (lbl, v) in ["X", "Y", "Z"].iter().zip(self.cfg.profile.lio.extrinsic_t.iter_mut()) {
                                         ui.label(*lbl);
                                         ui.add(egui::DragValue::new(v).speed(0.001).fixed_decimals(5));
                                     }
@@ -1230,7 +1276,7 @@ impl eframe::App for LivoxMappingApp {
                                         for row in 0..3 {
                                             for col in 0..3 {
                                                 ui.add(
-                                                    egui::DragValue::new(&mut self.cfg.lio.extrinsic_r[row * 3 + col])
+                                                    egui::DragValue::new(&mut self.cfg.profile.lio.extrinsic_r[row * 3 + col])
                                                         .speed(0.01)
                                                         .fixed_decimals(4),
                                                 );
@@ -1255,70 +1301,70 @@ impl eframe::App for LivoxMappingApp {
                                 .show(ui, |ui| {
                                     ui.label("Color Mode:");
                                     egui::ComboBox::from_id_salt("color_mode_cb")
-                                        .selected_text(self.cfg.view.color_mode.label())
+                                        .selected_text(self.cfg.env.view.color_mode.label())
                                         .width(160.0)
                                         .show_ui(ui, |ui| {
                                             for m in ColorMode::ALL {
-                                                ui.selectable_value(&mut self.cfg.view.color_mode, m, m.label());
+                                                ui.selectable_value(&mut self.cfg.env.view.color_mode, m, m.label());
                                             }
                                         });
                                     ui.end_row();
 
                                     ui.label("Point Size:");
-                                    ui.add(egui::Slider::new(&mut self.cfg.view.point_size, 1.0..=8.0).suffix(" px"));
+                                    ui.add(egui::Slider::new(&mut self.cfg.env.view.point_size, 1.0..=8.0).suffix(" px"));
                                     ui.end_row();
 
                                     ui.label("Color Z Range:");
-                                    ui.checkbox(&mut self.cfg.view.auto_color_range, "Auto Z bounds");
+                                    ui.checkbox(&mut self.cfg.env.view.auto_color_range, "Auto Z bounds");
                                     ui.end_row();
 
-                                    if !self.cfg.view.auto_color_range {
+                                    if !self.cfg.env.view.auto_color_range {
                                         ui.label("Z Min / Max:");
                                         ui.horizontal(|ui| {
-                                            ui.add(egui::DragValue::new(&mut self.cfg.view.color_z_min).speed(0.1).suffix("m"));
-                                            ui.add(egui::DragValue::new(&mut self.cfg.view.color_z_max).speed(0.1).suffix("m"));
+                                            ui.add(egui::DragValue::new(&mut self.cfg.env.view.color_z_min).speed(0.1).suffix("m"));
+                                            ui.add(egui::DragValue::new(&mut self.cfg.env.view.color_z_max).speed(0.1).suffix("m"));
                                         });
                                         ui.end_row();
                                     }
 
                                     ui.label("Live Z-Slice Cut:");
-                                    ui.checkbox(&mut self.cfg.view.z_clip_enabled, "Hide ceiling/floor");
+                                    ui.checkbox(&mut self.cfg.env.view.z_clip_enabled, "Hide ceiling/floor");
                                     ui.end_row();
 
-                                    if self.cfg.view.z_clip_enabled {
+                                    if self.cfg.env.view.z_clip_enabled {
                                         ui.label("Clip Z Min:");
                                         if ui
-                                            .add(egui::Slider::new(&mut self.cfg.view.z_clip_min, -20.0..=20.0).suffix(" m"))
+                                            .add(egui::Slider::new(&mut self.cfg.env.view.z_clip_min, -20.0..=20.0).suffix(" m"))
                                             .changed()
-                                            && self.cfg.view.z_clip_min > self.cfg.view.z_clip_max
+                                            && self.cfg.env.view.z_clip_min > self.cfg.env.view.z_clip_max
                                         {
-                                            self.cfg.view.z_clip_max = self.cfg.view.z_clip_min;
+                                            self.cfg.env.view.z_clip_max = self.cfg.env.view.z_clip_min;
                                         }
                                         ui.end_row();
 
                                         ui.label("Clip Z Max:");
                                         if ui
-                                            .add(egui::Slider::new(&mut self.cfg.view.z_clip_max, -20.0..=20.0).suffix(" m"))
+                                            .add(egui::Slider::new(&mut self.cfg.env.view.z_clip_max, -20.0..=20.0).suffix(" m"))
                                             .changed()
-                                            && self.cfg.view.z_clip_max < self.cfg.view.z_clip_min
+                                            && self.cfg.env.view.z_clip_max < self.cfg.env.view.z_clip_min
                                         {
-                                            self.cfg.view.z_clip_min = self.cfg.view.z_clip_max;
+                                            self.cfg.env.view.z_clip_min = self.cfg.env.view.z_clip_max;
                                         }
                                         ui.end_row();
                                     }
 
                                     ui.label("Grid Radius:");
-                                    ui.add(egui::Slider::new(&mut self.cfg.view.grid_extent, 5..=80).suffix(" m"));
+                                    ui.add(egui::Slider::new(&mut self.cfg.env.view.grid_extent, 5..=80).suffix(" m"));
                                     ui.end_row();
                                 });
 
                             ui.horizontal_wrapped(|ui| {
-                                ui.checkbox(&mut self.cfg.view.show_grid, "Grid");
-                                ui.checkbox(&mut self.cfg.view.show_axes, "Axes");
-                                ui.checkbox(&mut self.cfg.view.show_trajectory, "Trajectory");
-                                ui.checkbox(&mut self.cfg.view.show_loop_closures, "Loop Links");
-                                ui.checkbox(&mut self.cfg.view.show_sensor_pose, "LiDAR Pose");
-                                ui.checkbox(&mut self.cfg.view.follow_sensor, "Follow LiDAR");
+                                ui.checkbox(&mut self.cfg.env.view.show_grid, "Grid");
+                                ui.checkbox(&mut self.cfg.env.view.show_axes, "Axes");
+                                ui.checkbox(&mut self.cfg.env.view.show_trajectory, "Trajectory");
+                                ui.checkbox(&mut self.cfg.env.view.show_loop_closures, "Loop Links");
+                                ui.checkbox(&mut self.cfg.env.view.show_sensor_pose, "LiDAR Pose");
+                                ui.checkbox(&mut self.cfg.env.view.follow_sensor, "Follow LiDAR");
                             });
                         });
 
@@ -1337,15 +1383,15 @@ impl eframe::App for LivoxMappingApp {
                                     ui.label("Output Folder:");
                                     ui.horizontal(|ui| {
                                         ui.add(
-                                            egui::TextEdit::singleline(&mut self.cfg.export.output_dir)
+                                            egui::TextEdit::singleline(&mut self.cfg.env.export.output_dir)
                                                 .desired_width(130.0),
                                         );
                                         if ui.small_button("…").on_hover_text("Choose output folder").clicked() {
                                             if let Some(d) = rfd::FileDialog::new()
-                                                .set_directory(&self.cfg.export.output_dir)
+                                                .set_directory(self.cfg.output_dir_path())
                                                 .pick_folder()
                                             {
-                                                self.cfg.export.output_dir = d.to_string_lossy().to_string();
+                                                self.cfg.env.export.output_dir = d.to_string_lossy().to_string();
                                             }
                                         }
                                     });
@@ -1353,20 +1399,20 @@ impl eframe::App for LivoxMappingApp {
 
                                     ui.label("Map Format:");
                                     egui::ComboBox::from_id_salt("map_fmt_cb")
-                                        .selected_text(self.cfg.export.format.label())
+                                        .selected_text(self.cfg.env.export.format.label())
                                         .width(160.0)
                                         .show_ui(ui, |ui| {
                                             for f in MapFormat::ALL {
-                                                ui.selectable_value(&mut self.cfg.export.format, f, f.label());
+                                                ui.selectable_value(&mut self.cfg.env.export.format, f, f.label());
                                             }
                                         });
                                     ui.end_row();
                                 });
 
-                            ui.checkbox(&mut self.cfg.export.auto_save_on_stop, "Auto-save map when stopping");
-                            ui.checkbox(&mut self.cfg.export.save_trajectory, "Also save trajectory (pos_log.txt)");
+                            ui.checkbox(&mut self.cfg.env.export.auto_save_on_stop, "Auto-save map when stopping");
+                            ui.checkbox(&mut self.cfg.env.export.save_trajectory, "Also save trajectory (pos_log.txt)");
                             ui.checkbox(
-                                &mut self.cfg.export.apply_z_clip_on_export,
+                                &mut self.cfg.env.export.apply_z_clip_on_export,
                                 "Apply active Z-Slice filter when exporting",
                             );
                         });
@@ -1385,17 +1431,97 @@ impl eframe::App for LivoxMappingApp {
                                     .spacing([8.0, 4.0])
                                     .show(ui, |ui| {
                                         ui.label("Duration (s):");
-                                        ui.add(egui::DragValue::new(&mut self.cfg.sim.duration).range(5.0..=180.0));
+                                        ui.add(egui::DragValue::new(&mut self.cfg.env.sim.duration).range(5.0..=180.0));
                                         ui.end_row();
                                         ui.label("Orbit Radius (m):");
-                                        ui.add(egui::DragValue::new(&mut self.cfg.sim.radius).range(1.0..=30.0).speed(0.2));
+                                        ui.add(egui::DragValue::new(&mut self.cfg.env.sim.radius).range(1.0..=30.0).speed(0.2));
                                         ui.end_row();
                                         ui.label("Points / Scan:");
-                                        ui.add(egui::DragValue::new(&mut self.cfg.sim.points_per_scan).range(400..=6000).speed(100));
+                                        ui.add(egui::DragValue::new(&mut self.cfg.env.sim.points_per_scan).range(400..=6000).speed(100));
                                         ui.end_row();
                                     });
-                                ui.checkbox(&mut self.cfg.sim.realtime_pacing, "Smooth real-time playback");
+                                ui.checkbox(&mut self.cfg.env.sim.realtime_pacing, "Smooth real-time playback");
                             });
+                        });
+
+                        ui.add_space(6.0);
+
+                        // 8. ROS 2 TOPICS & CONTROL STATUS
+                        egui::CollapsingHeader::new(
+                            RichText::new("🤖 ROS 2 Node & Topics").strong().size(13.5),
+                        )
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            let ros_active = self.ros2.handle.is_enabled();
+                            ui.horizontal(|ui| {
+                                ui.label("Bridge:");
+                                ui.label(
+                                    RichText::new(if ros_active {
+                                        "● Active (r2r / DDS)"
+                                    } else {
+                                        "○ Disabled / Offline"
+                                    })
+                                    .strong()
+                                    .color(if ros_active { ACCENT_GREEN } else { TEXT_MUTED }),
+                                );
+                            });
+                            let r = &self.cfg.env.ros2;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Node: {}   NS: {}   Frames: {} -> {} -> {} -> {}",
+                                    r.node_name,
+                                    if r.namespace.is_empty() { "/" } else { &r.namespace },
+                                    r.frames.map,
+                                    r.frames.odom,
+                                    r.frames.base_link,
+                                    r.frames.lidar,
+                                ))
+                                .font(FontId::monospace(10.5))
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("Data Topics:").strong().size(11.5));
+                            for (label, topic) in [
+                                ("Map", &r.topics.map_cloud),
+                                ("Scan", &r.topics.cloud_registered),
+                                ("Raw", &r.topics.cloud_raw),
+                                ("IMU", &r.topics.imu),
+                                ("Odom", &r.topics.odometry),
+                                ("Pose", &r.topics.pose),
+                                ("Path", &r.topics.path),
+                                ("Status", &r.topics.status_text),
+                                ("Diag", &r.topics.status),
+                            ] {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  {:6} {}",
+                                        label,
+                                        r.resolve_topic(topic)
+                                    ))
+                                    .font(FontId::monospace(10.0))
+                                    .color(Color32::from_rgb(160, 185, 210)),
+                                );
+                            }
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("Control Topics:").strong().size(11.5));
+                            for (label, topic) in [
+                                ("Ctrl", &r.topics.cmd_control),
+                                ("Prof", &r.topics.cmd_profile),
+                                ("Save", &r.topics.cmd_save_map),
+                                ("Mode", &r.topics.cmd_mode),
+                                ("Param", &r.topics.cmd_param),
+                                ("Ack", &r.topics.cmd_ack),
+                            ] {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "  {:6} {}",
+                                        label,
+                                        r.resolve_topic(topic)
+                                    ))
+                                    .font(FontId::monospace(10.0))
+                                    .color(Color32::from_rgb(140, 210, 185)),
+                                );
+                            }
                         });
                     });
                 });
@@ -1443,7 +1569,7 @@ impl eframe::App for LivoxMappingApp {
                     ctx.pixels_per_point(),
                     self.engine.shared.clone(),
                     mvp,
-                    self.cfg.view.clone(),
+                    self.cfg.env.view.clone(),
                 );
                 ui.painter().add(cb);
 

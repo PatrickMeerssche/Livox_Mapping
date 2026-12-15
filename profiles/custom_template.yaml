@@ -1,0 +1,125 @@
+# =============================================================================
+# Profile: Custom Template (Copy & Customize for Your Robot / Environment)
+# =============================================================================
+# How to create your own profile:
+#   1. Copy this file:  cp profiles/custom_template.yaml profiles/my_robot.yaml
+#   2. Edit the parameters below to match your sensor mount and environment.
+#   3. Activate it in ANY of 3 ways:
+#        a) Set `profile: "my_robot.yaml"` in `config.yaml`
+#        b) Run `./Livox_Mapping profile=my_robot.yaml`
+#        c) Publish `"my_robot.yaml"` to `/livox_mapping/cmd/profile` at runtime
+#
+# Tip: Any omitted key falls back to safe Mid-360 defaults, so your custom
+#      profile can either be complete or override only what you care about.
+# =============================================================================
+
+name: "Custom Template"
+description: "Annotated starter template for custom Mid-360 / robot sensor & SLAM tuning"
+
+# -----------------------------------------------------------------------------
+# 1. SENSOR & PACKET PREPROCESSING
+# -----------------------------------------------------------------------------
+sensor:
+  # true  = IMU linear acceleration is in g (Mid-360 default -> multiplied by 9.80665)
+  # false = IMU linear acceleration is already in m/s^2 (e.g. external ROS 2 IMU)
+  acc_in_g: true
+
+  # true  = Use Mid-360 shared 64-bit hardware nanosecond clock (strongly recommended)
+  # false = Use host system clock (only for sensors without hardware timestamp sync)
+  use_hardware_timestamps: true
+
+  # Reject Mid-360 spatial/dragging (0x03), atmospheric (0x0C), and low-conf (0x30) points.
+  strict_tag_filter: true
+
+  # Scan accumulation window (ms). 100.0 ms = 10 Hz (standard Mid-360).
+  scan_period_ms: 100.0
+
+  # Optional auto-stop timer for fixed-duration automated captures.
+  auto_stop_enabled: false
+  auto_stop_secs: 60.0
+
+# -----------------------------------------------------------------------------
+# 2. FAST-LIO2 ODOMETRY, MAPPING & IMU/EXTRINSICS
+# -----------------------------------------------------------------------------
+lio:
+  # LiDAR scan model: "Avia" (Mid-360 / Avia), "Velodyne", "Ouster"
+  lidar_type: "Avia"
+  feature_extract_enable: false  # Keep false for FAST-LIO2 direct registration
+
+  # Point decimation for IEKF tracking: 1 (all), 2 (high detail), 3 (balanced), 4 (fast).
+  point_filter_num: 3
+
+  # Minimum range blind sphere (m). Increase if robot chassis, cables, or operator appear in scans.
+  # Recommended: 0.65–0.85 m handheld, 0.50–1.20 m on a robot/vehicle.
+  blind: 0.80
+
+  n_scans: 4                     # Number of laser channels (Mid-360 = 4)
+  scan_rate: 10                  # Scan frequency in Hz (Mid-360 = 10)
+  timestamp_unit: "Us"           # Per-point offset time unit: "Ns" | "Us" | "Ms" | "Sec"
+
+  # Tracking voxel sizes (m). Keep >= 0.20 m for Mid-360!
+  #   Indoor : 0.20–0.30 m   |   Outdoor : 0.40–0.50 m
+  filter_size_surf: 0.30
+  filter_size_map: 0.30
+
+  # Separate high-resolution output map (decoupled from the coarser ikd-Tree tracking map).
+  use_dense_map: true
+  # Output map voxel size (m): 0.04 (high detail), 0.08 (balanced), 0.15 (outdoor/light RAM).
+  dense_map_voxel: 0.08
+
+  # Protect the accumulated map from high-residual / jump frames.
+  divergence_guard: true
+
+  # Local ikd-Tree sliding box (m) and max LiDAR range (m).
+  # Note: cube_len is automatically clamped >= 3.5 * det_range.
+  cube_len: 1000.0
+  det_range: 100.0
+  fov_deg: 360.0
+
+  # IEKF IMU noise covariances:
+  #   Smooth handheld / indoor wheeled robot : gyr_cov=0.1,  acc_cov=0.1
+  #   Vibrating UGV / drone / rough terrain  : gyr_cov=0.25, acc_cov=0.35
+  gyr_cov: 0.1
+  acc_cov: 0.1
+  b_gyr_cov: 0.0001
+  b_acc_cov: 0.0001
+
+  # Keep false for Mid-360's built-in IMU (only enable if calibrating a separate external IMU).
+  extrinsic_est_en: false
+  time_sync_en: false
+  time_offset_lidar_to_imu: 0.0
+
+  # Rigid LiDAR-to-IMU extrinsic transform (Mid-360 factory values below).
+  # If you mount the Mid-360 upside-down or rotated relative to base_link, adjust TF or
+  # extrinsic_r (3x3 row-major) accordingly.
+  extrinsic_t: [-0.011, -0.02329, 0.04412]
+  extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+
+  # Max IEKF Gauss-Newton iterations per scan (3–5; 4 is recommended).
+  max_iteration: 4
+
+# -----------------------------------------------------------------------------
+# 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)
+# -----------------------------------------------------------------------------
+slam:
+  enabled: true                  # Set false for pure FAST-LIO2 odometry without keyframes/PGO
+  keyframe_dist_m: 0.60          # Translation threshold (m) to spawn a keyframe (0.5–1.5 m)
+  keyframe_angle_deg: 20.0       # Rotation threshold (deg) to spawn a keyframe (15–30 deg)
+  loop_closure_enabled: true     # Auto-close revisited loops via Scan Context + ICP + SE(3) PGO
+  loop_search_radius_m: 3.5      # Spatial search radius (m) for candidate loop keyframes
+  loop_min_kf_gap: 20            # Minimum keyframe gap before testing a loop closure
+  loop_max_icp_rmse: 0.05        # Stricter (0.04–0.05) = safer in corridors; looser (0.07) = outdoor
+  loop_min_fitness: 0.58         # Required inlier overlap fraction (0.45–0.70)
+  auto_relocalize: true          # Recover automatically if Ethernet drops or tracking is lost
+
+# -----------------------------------------------------------------------------
+# 4. MOVING-OBJECT / GHOST CLEANUP (3D FREE-SPACE RAY-CARVING)
+# -----------------------------------------------------------------------------
+dynamic_filter:
+  enabled: true                  # Erase smears left by moving people/vehicles
+  live_carving: true             # Carve continuously while mapping (or trigger manually via ~/cmd/control)
+  min_clear_obs: 3               # Distinct frames that must see through a voxel before removing it (2–6)
+  clear_ratio: 1.5               # Erase if pass-through rays >= hits * clear_ratio (1.0 = aggressive, 2.5 = conservative)
+  max_carve_range_m: 15.0        # Max carving distance (m)
+  stop_margin_m: 0.28            # Stop carving this far before wall hits (protects static walls)
+  rays_per_frame: 1000           # Sampled carving rays per scan (500–2000)

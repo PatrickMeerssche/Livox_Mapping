@@ -1,0 +1,78 @@
+# =============================================================================
+# Profile: Balanced Mid-360 (8 cm Dense Map / 30 cm Tracking ikd-Tree)
+# =============================================================================
+# Best for: General-purpose indoor, mixed indoor-outdoor, handheld, and mobile
+#           robot mapping — great balance of detail, CPU load, and robustness.
+# Select via: `profile: "balanced_mid360.yaml"` in config.yaml, or
+#             `./Livox_Mapping profile=balanced_mid360.yaml`
+# =============================================================================
+
+name: "Balanced Mid-360"
+description: "8 cm dense map with 30 cm tracking ikd-Tree — ideal balance of speed, detail, and robustness"
+
+# -----------------------------------------------------------------------------
+# 1. SENSOR & PACKET PREPROCESSING
+# -----------------------------------------------------------------------------
+sensor:
+  acc_in_g: true                 # Mid-360 IMU outputs acceleration in g (true -> convert to m/s^2)
+  use_hardware_timestamps: true  # Use Mid-360 shared 64-bit hardware nanosecond clock
+  strict_tag_filter: true        # Filter spatial/dragging, dust, and low-confidence Mid-360 noise tags
+  scan_period_ms: 100.0          # 100 ms = 10 Hz scan framing
+  auto_stop_enabled: false       # Set true to auto-stop & save after `auto_stop_secs`
+  auto_stop_secs: 60.0
+
+# -----------------------------------------------------------------------------
+# 2. FAST-LIO2 ODOMETRY, MAPPING & IMU/EXTRINSICS
+# -----------------------------------------------------------------------------
+lio:
+  lidar_type: "Avia"             # Native Mid-360 scan type
+  feature_extract_enable: false  # Direct surface registration (FAST-LIO2)
+  point_filter_num: 3            # Keep 1/3 raw points for IEKF tracking (fast + accurate)
+  blind: 0.80                    # Discard points < 0.80 m (keeps operator body / robot chassis out)
+  n_scans: 4                     # Mid-360 laser line count
+  scan_rate: 10                  # Nominal scan rate (Hz)
+  timestamp_unit: "Us"           # Per-point offset unit ("Ns" | "Us" | "Ms" | "Sec")
+  filter_size_surf: 0.30         # Per-frame odometry downsampling voxel (m; keep >= 0.20 m)
+  filter_size_map: 0.30          # Tracking ikd-Tree map voxel (m; 0.30 m is very stable)
+  use_dense_map: true            # Decoupled dense map for higher visual/export resolution
+  dense_map_voxel: 0.08          # Output map resolution (0.08 m = 8 cm)
+  divergence_guard: true         # Reject corrupted frames from entering the global map
+  cube_len: 1000.0               # Local ikd-Tree box size (auto-clamped >= 3.5 * det_range)
+  det_range: 100.0               # Max LiDAR range (m)
+  fov_deg: 360.0                 # Horizontal field of view (deg)
+  gyr_cov: 0.1                   # Gyroscope measurement noise covariance
+  acc_cov: 0.1                   # Accelerometer measurement noise covariance
+  b_gyr_cov: 0.0001              # Gyroscope bias random-walk covariance
+  b_acc_cov: 0.0001              # Accelerometer bias random-walk covariance
+  extrinsic_est_en: false        # Keep false for Mid-360's rigid factory-calibrated built-in IMU
+  time_sync_en: false
+  time_offset_lidar_to_imu: 0.0  # Fixed IMU-to-LiDAR time offset (s)
+  extrinsic_t: [-0.011, -0.02329, 0.04412]                      # Mid-360 factory translation (m)
+  extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]    # Mid-360 factory rotation (3x3 row-major)
+  max_iteration: 4               # Max IEKF Gauss-Newton iterations per scan
+
+# -----------------------------------------------------------------------------
+# 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)
+# -----------------------------------------------------------------------------
+slam:
+  enabled: true                  # Enable keyframe pose-graph SLAM backend
+  keyframe_dist_m: 0.60          # Keyframe spacing by translation (m)
+  keyframe_angle_deg: 20.0       # Keyframe spacing by rotation (deg)
+  loop_closure_enabled: true     # Automatic loop closure + SE(3) Pose-Graph Optimization
+  loop_search_radius_m: 3.5      # Search radius (m) for loop candidates
+  loop_min_kf_gap: 20            # Minimum keyframe gap between loop pairs
+  loop_max_icp_rmse: 0.05        # Max point-to-plane ICP RMSE (m) to accept a loop
+  loop_min_fitness: 0.58         # Min overlapping inlier ratio (0.0–1.0) to accept a loop
+  auto_relocalize: true          # Global 360 deg + gravity + ICP recovery after tracking loss/drops
+
+# -----------------------------------------------------------------------------
+# 4. MOVING-OBJECT / GHOST CLEANUP (3D FREE-SPACE RAY-CARVING)
+# -----------------------------------------------------------------------------
+dynamic_filter:
+  enabled: true                  # Auto-erase moving people/objects on revisited space
+  live_carving: true             # Carve ghosts live during mapping
+  min_clear_obs: 3               # Clear-ray observations needed before erasing a voxel
+  clear_ratio: 1.5               # Pass-through / hit ratio threshold (lower = more aggressive)
+  max_carve_range_m: 15.0        # Max ray-carving distance (m)
+  stop_margin_m: 0.28            # Wall safety margin (m) — prevents eroding static walls
+  rays_per_frame: 900            # Carving rays sampled per scan

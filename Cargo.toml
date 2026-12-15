@@ -3,31 +3,45 @@ members = [".", "crates/fast-lio"]
 
 [package]
 name = "Livox_Mapping"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "ZED-style standalone 3D LiDAR-Inertial Mapping GUI for Livox Mid-360 (Livox-SDK2 + FAST-LIO2 + Vulkan, no ROS)"
+description = "High-performance ROS 2 Humble & Headless/Vulkan 3D LiDAR-Inertial Mapping Studio for Livox Mid-360 (Livox-SDK2 + FAST-LIO2 + PGO + Ray-Carving)"
 
 [[bin]]
 name = "Livox_Mapping"
 path = "src/main.rs"
 
+[features]
+default = ["ros2", "gui"]
+ros2 = ["dep:r2r", "dep:futures"]
+gui = ["dep:eframe", "dep:rfd"]
+
 [dependencies]
 fast-lio = { path = "crates/fast-lio" }
 livox-sdk2 = "0.1"
 nalgebra = "0.33"
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+chrono = "0.4"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }
+ctrlc = { version = "3.4", features = ["termination"] }
 
+# High-performance native ROS 2 Humble C rcl bindings (zero-hop DDS)
+r2r = { version = "0.9", optional = true }
+futures = { version = "0.3", optional = true }
+
+# Optional Vulkan 3D GUI (omit with --no-default-features --features ros2 for pure headless builds)
 eframe = { version = "0.31", default-features = false, features = [
     "accesskit",
     "default_fonts",
     "wayland",
     "wgpu",
     "x11",
-] }
-bytemuck = { version = "1", features = ["derive"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
-chrono = "0.4"
+], optional = true }
+rfd = { version = "0.15", default-features = false, features = ["gtk3"], optional = true }
 
 [profile.release]
 opt-level = 3

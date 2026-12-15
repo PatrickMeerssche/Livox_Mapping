@@ -1,0 +1,78 @@
+# =============================================================================
+# Profile: Outdoor Fast (15 cm Dense Map / 50 cm Tracking ikd-Tree / 200 m Range)
+# =============================================================================
+# Best for: Large outdoor campuses, streets, UGVs/drones, faster motion, and
+#           embedded SBCs (Jetson Orin Nano, Raspberry Pi 5, low-power CPUs).
+# Select via: `profile: "outdoor_fast.yaml"` in config.yaml, or
+#             `./Livox_Mapping profile=outdoor_fast.yaml`
+# =============================================================================
+
+name: "Outdoor Fast"
+description: "15 cm dense map with 50 cm tracking ikd-Tree and 200 m range — optimized for large areas and embedded SBCs"
+
+# -----------------------------------------------------------------------------
+# 1. SENSOR & PACKET PREPROCESSING
+# -----------------------------------------------------------------------------
+sensor:
+  acc_in_g: true                 # Mid-360 IMU outputs acceleration in g (true -> convert to m/s^2)
+  use_hardware_timestamps: true  # Use Mid-360 shared 64-bit hardware nanosecond clock
+  strict_tag_filter: true        # Reject sun/dust/dragging returns outdoors
+  scan_period_ms: 100.0          # 100 ms = 10 Hz scan framing
+  auto_stop_enabled: false       # Set true to auto-stop & save after `auto_stop_secs`
+  auto_stop_secs: 60.0
+
+# -----------------------------------------------------------------------------
+# 2. FAST-LIO2 ODOMETRY, MAPPING & IMU/EXTRINSICS
+# -----------------------------------------------------------------------------
+lio:
+  lidar_type: "Avia"
+  feature_extract_enable: false
+  point_filter_num: 4            # Keep 1/4 raw points for lowest CPU usage at long range
+  blind: 1.00                    # 1.0 m blind zone clears robot/vehicle body & operator
+  n_scans: 4
+  scan_rate: 10
+  timestamp_unit: "Us"
+  filter_size_surf: 0.50         # Coarser 50 cm odometry voxel for fast large-scale outdoor tracking
+  filter_size_map: 0.50          # Coarser 50 cm ikd-Tree keeps KNN lookup sub-millisecond over 200 m
+  use_dense_map: true
+  dense_map_voxel: 0.15          # 15 cm output map keeps multi-hundred-meter maps lightweight in RAM
+  divergence_guard: true
+  cube_len: 1500.0               # Large local map box (1.5 km) for long outdoor trajectories
+  det_range: 200.0               # Extended max range (m) to capture distant buildings & trees
+  fov_deg: 360.0
+  gyr_cov: 0.1                   # Increase to 0.2–0.3 if mounted on a vibrating UGV/drone
+  acc_cov: 0.1                   # Increase to 0.2–0.5 on rough terrain / heavy vibration
+  b_gyr_cov: 0.0001
+  b_acc_cov: 0.0001
+  extrinsic_est_en: false        # Keep false for Mid-360's built-in IMU
+  time_sync_en: false
+  time_offset_lidar_to_imu: 0.0
+  extrinsic_t: [-0.011, -0.02329, 0.04412]
+  extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+  max_iteration: 3               # 3 IEKF iterations for higher headroom on Jetson/RPi
+
+# -----------------------------------------------------------------------------
+# 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)
+# -----------------------------------------------------------------------------
+slam:
+  enabled: true
+  keyframe_dist_m: 1.00          # Wider 1.0 m keyframe spacing for long outdoor paths
+  keyframe_angle_deg: 25.0       # Keyframe rotation trigger (deg)
+  loop_closure_enabled: true
+  loop_search_radius_m: 5.0      # Larger 5 m search radius to catch wider outdoor loops
+  loop_min_kf_gap: 20
+  loop_max_icp_rmse: 0.07        # Slightly relaxed 7 cm ICP threshold for sparser outdoor returns
+  loop_min_fitness: 0.52         # Min inlier overlap ratio outdoors
+  auto_relocalize: true
+
+# -----------------------------------------------------------------------------
+# 4. MOVING-OBJECT / GHOST CLEANUP (3D FREE-SPACE RAY-CARVING)
+# -----------------------------------------------------------------------------
+dynamic_filter:
+  enabled: true                  # Erase passing cars, bikes, and pedestrians
+  live_carving: true
+  min_clear_obs: 3
+  clear_ratio: 1.5
+  max_carve_range_m: 25.0        # Longer carving reach outdoors
+  stop_margin_m: 0.40            # Wider wall/foliage safety margin (m)
+  rays_per_frame: 600            # Lighter CPU footprint for embedded systems
