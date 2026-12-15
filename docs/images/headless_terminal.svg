@@ -1,0 +1,66 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 390" width="980" height="390" role="img" aria-label="Livox_Mapping Headless ROS 2 Terminal Session">
+  <!-- Window Frame -->
+  <rect x="0" y="0" width="980" height="390" rx="14" fill="#0b1017" stroke="#334155" stroke-width="1.5"/>
+  <!-- Title Bar -->
+  <rect x="0" y="0" width="980" height="34" rx="14" fill="#161f2c"/>
+  <rect x="0" y="20" width="980" height="14" fill="#161f2c"/>
+  <circle cx="20" cy="17" r="6" fill="#ef4444"/>
+  <circle cx="40" cy="17" r="6" fill="#f59e0b"/>
+  <circle cx="60" cy="17" r="6" fill="#22c55e"/>
+  <text x="345" y="21" font-family="DejaVu Sans, Segoe UI, sans-serif" font-size="12" font-weight="600" fill="#94a3b8">Livox_Mapping — Headless ROS 2 Humble Node</text>
+
+  <!-- Command -->
+  <text x="20" y="64" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#34d399">$</text>
+  <text x="36" y="64" font-family="DejaVu Sans Mono, monospace" font-size="12.5" font-weight="700" fill="#f8fafc">./Livox_Mapping profile=indoor_high_detail.yaml</text>
+
+  <!-- Log lines (aligned columns: x=20 timestamp, x=116 level, x=156 message) -->
+  <text x="20"  y="88"  font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:06.102</text>
+  <text x="116" y="88"  font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="88"  font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">Session log file: ./logs/livox_mapping_2026-12-15_13-12-06.log</text>
+
+  <text x="20"  y="108" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:06.103</text>
+  <text x="116" y="108" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="108" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">Loaded config.yaml  profile=indoor_high_detail.yaml  headless=true  ros2=true</text>
+
+  <text x="20"  y="128" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:06.118</text>
+  <text x="116" y="128" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="128" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">ROS 2 Humble node ready (r2r/DDS)  node=/livox_mapping  /tf + /tf_static</text>
+
+  <text x="20"  y="148" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:06.119</text>
+  <text x="116" y="148" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="148" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">Auto-selected host_ip=192.168.1.1 on interface 'enp4s0'</text>
+
+  <text x="20"  y="168" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:06.221</text>
+  <text x="116" y="168" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="168" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">First scan received: 17,788 pts, span=100.3 ms, clock=Mid-360 HW ns (synced)</text>
+
+  <text x="20"  y="188" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:08.120</text>
+  <text x="116" y="188" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#4ade80">INFO</text>
+  <text x="156" y="188" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#4ade80">Discovered Mid-360 @ 192.168.1.145</text>
+
+  <text x="20"  y="212" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:10.125</text>
+  <text x="116" y="212" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="212" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#4ade80" font-weight="700">TRACKING OK</text>
+  <text x="246" y="212" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">t=4.0s  pts=37,776  kf=2  clean=115  res=1.50cm  drops=0</text>
+
+  <text x="20"  y="232" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#64748b">13:12:12.131</text>
+  <text x="116" y="232" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#22d3ee">INFO</text>
+  <text x="156" y="232" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#4ade80" font-weight="700">TRACKING OK</text>
+  <text x="246" y="232" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">t=6.0s  pts=40,292  kf=3  clean=144  res=1.48cm  drops=0</text>
+
+  <!-- Divider for Topic Control -->
+  <line x1="20" y1="252" x2="960" y2="252" stroke="#1e293b" stroke-dasharray="4 4"/>
+  <text x="20" y="276" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#94a3b8"># From another terminal or any ROS 2 node — full topic-driven control:</text>
+
+  <text x="20" y="298" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#34d399">$</text>
+  <text x="36" y="298" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#f8fafc">ros2 topic pub --once /livox_mapping/cmd/save_map std_msgs/msg/String "{data: '/tmp/lab.ply'}"</text>
+
+  <text x="20" y="320" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#34d399">$</text>
+  <text x="36" y="320" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#f8fafc">ros2 topic pub --once /livox_mapping/cmd/profile  std_msgs/msg/String "{data: 'outdoor_fast.yaml'}"</text>
+
+  <text x="20"  y="346" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#4ade80">[/livox_mapping/cmd/ack]</text>
+  <text x="202" y="346" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">ok: Saved 40292 points -&gt; /tmp/lab.ply (+ trajectory)</text>
+
+  <text x="20"  y="368" font-family="DejaVu Sans Mono, monospace" font-size="12" font-weight="700" fill="#4ade80">[/livox_mapping/cmd/ack]</text>
+  <text x="202" y="368" font-family="DejaVu Sans Mono, monospace" font-size="12" fill="#cbd5e1">ok: switched profile to 'outdoor_fast.yaml' and restarted session</text>
+</svg>

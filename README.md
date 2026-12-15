@@ -1,237 +1,229 @@
-# Livox_Mapping (ROS 2 Humble Edition — `ros2` branch)
+<div align="center">
 
-A high-performance Rust 3D spatial mapping & SLAM node for the **Livox Mid-360** LiDAR, combining **Livox-SDK2**, **FAST-LIO2**, **Loop Closure + SE(3) Pose-Graph Optimization**, **Global Lost-Tracking Relocalization**, **3D Free-Space Ray-Carving (Moving-Object Cleanup)**, **100% YAML Environment + Profile Configuration**, **Dual Terminal + File Logging**, and **Native ROS 2 Humble (`r2r` / DDS)** topic publishing and topic-driven control — designed to run **headless by default** with an optional **Vulkan (`wgpu`)** 3D GUI.
+# Livox_Mapping
 
-> Looking for the standalone zero-ROS GUI edition? See the [`main`](https://github.com/PatrickMeerssche/Livox_Mapping/tree/main) branch.
-> For the complete parameter reference, tuning cheat sheet, `ros2 bag` workflows, systemd deployment, and troubleshooting, see **[docs/GUIDE.md](docs/GUIDE.md)**.
+**Real-Time 3D LiDAR-Inertial Mapping & SLAM for the Livox Mid-360 — Built in Rust with Native ROS 2 Humble**
 
----
+[![ROS 2 Humble](https://img.shields.io/badge/ROS_2-Humble-22314E?logo=ros&logoColor=white)](https://docs.ros.org/en/humble/)
+[![Rust](https://img.shields.io/badge/Rust-2024_Edition-DEA584?logo=rust&logoColor=black)](https://www.rust-lang.org/)
+[![Vulkan](https://img.shields.io/badge/3D_GUI-Vulkan_(wgpu)-AC162C?logo=vulkan&logoColor=white)](https://wgpu.rs/)
+[![Sensor](https://img.shields.io/badge/LiDAR-Livox_Mid--360-0891B2)](#)
+[![Shells](https://img.shields.io/badge/Shells-Bash_%7C_Zsh_%7C_Fish_%7C_sh-10B981)](#shell-setup--tab-completion)
 
-## Highlights
+*Plug in your Mid-360, run one command, and get drift-corrected 3D maps, live ROS 2 topics & TF2, moving-object cleanup, and an optional Vulkan 3D studio.*
 
-- **Native In-Process ROS 2 Humble (`r2r` -> C `rcl` -> DDS):** Zero Python/WebSocket bridge overhead, single-copy `PointCloud2` packing, non-blocking bounded DDS outbound queue so 10 Hz FAST-LIO2 never stalls.
-- **100% YAML Configuration (`config.yaml` + `profiles/*.yaml`):**
-  - [`config.yaml`](config.yaml) holds **environment settings**: active `profile`, `profiles_dir`, runtime (`headless`, `auto_start`, `mode`, `input_source`), network (`host_ip: "auto"` auto-detects your Mid-360 `192.168.1.x` Ethernet interface!), export paths/format, logging, ROS 2 node/frames/rates/topics, viewport, and simulator options.
-  - [`profiles/*.yaml`](profiles/) holds **all point-cloud, IMU, FAST-LIO2, SLAM, and moving-object cleanup parameters** — every key is documented inline. Drop any custom `.yaml` into `profiles/` and activate it by changing one line (`profile: my_robot.yaml`), passing `profile=my_robot.yaml`, or publishing to `/livox_mapping/cmd/profile`.
-- **Headless-First + Optional Vulkan 3D GUI:**
-  - Runs headless by default (`runtime.headless: true`), ready for onboard robots, Jetson, SSH, or `ros2 launch`.
-  - Pass `--gui` for the live Vulkan (`wgpu`) 3D viewport + ZED-style controls (never overwrites `config.yaml` on exit).
-  - Build without any GUI/GTK/Vulkan dependencies via `./Build.sh --headless`.
-- **Full ROS 2 Data & Topic Control:**
-  - Every data stream (registered cloud, raw cloud, accumulated map, IMU, odometry, pose, path, `/tf` + `/tf_static`, loop-closure markers, diagnostics, status JSON) has its own configurable topic in `config.yaml`.
-  - Every operation (`start`, `stop`, `pause`, `resume`, `clear`, `optimize`, `clean_ghosts`, `relocalize`, `save`, `shutdown`, profile/mode switching, live YAML parameter patching) is controllable via ROS 2 topics AND `std_srvs/srv/Trigger` services, with structured acknowledgments on `/livox_mapping/cmd/ack`.
-  - Supports `input_source: "ros2_topics"` to ingest `sensor_msgs/PointCloud2` + `sensor_msgs/Imu` from `ros2 bag play` or an external driver.
-- **Full Terminal + File Logging (`logs/`):**
-  - Timestamped structured logging (`tracing`) to both terminal and `logs/livox_mapping_<YYYY-MM-DD_HH-MM-SS>.log` with automatic retention pruning.
+<br>
+
+![Livox_Mapping Live Vulkan 3D GUI with Livox Mid-360](docs/images/gui_live_mid360.png)
+
+<sub>Live indoor capture from a Livox Mid-360 (`indoor_high_detail.yaml` — 4 cm dense map, 1.30 cm plane residual, 126k+ points in 6.6 s on Vulkan 4× MSAA).</sub>
+
+</div>
 
 ---
 
-## Quick Start (Ubuntu 22.04 + ROS 2 Humble)
+> **Branch note:** You are on the **`ros2`** branch (native ROS 2 Humble + YAML profiles + headless-first). Looking for the standalone zero-ROS GUI edition? Switch to [`main`](https://github.com/PatrickMeerssche/Livox_Mapping/tree/main).
+> Need deep tuning tips, QoS tables, `ros2 bag` replay, systemd setup, or troubleshooting? Read the **[Complete User Guide (docs/GUIDE.md)](docs/GUIDE.md)**.
 
-### 1. Install Dependencies
+---
+
+## Why Livox_Mapping?
+
+- **Built for real robots & headless runs** — Starts headless by default with everything preset in [`config.yaml`](config.yaml), logs every detail to terminal + `logs/`, and stops cleanly on `Ctrl+C` / `SIGTERM` with automatic map export.
+- **Maximum-performance ROS 2 Humble (`r2r` / DDS)** — Talks directly to C `rcl` in-process (zero Python/bridge overhead, single-copy `PointCloud2` packing, non-blocking outbound queue so DDS never stalls 10 Hz SLAM).
+- **100% YAML, profile-driven** — Environment settings live in [`config.yaml`](config.yaml); all LiDAR/IMU/SLAM parameters live in [`profiles/*.yaml`](profiles/). Switch presets by changing one line, passing `profile=indoor_high_detail.yaml`, or sending a ROS 2 topic message.
+- **Auto-correcting SLAM** — Combines **FAST-LIO2** odometry, **Loop Closure + SE(3) Pose-Graph Optimization**, **360° Lost-Tracking Relocalization**, and **3D Free-Space Ray-Carving** to automatically erase ghost smears from walking people.
+- **Optional Vulkan 3D Studio** — Add `--gui` anytime for a fast 4× MSAA GPU viewport, live Z-slice ceiling cutter, and one-click profile switching — or compile pure headless with zero GUI/GTK dependencies (`./Build.sh --headless`).
+
+---
+
+## Visual Tour
+
+### 1. Headless ROS 2 Node + Topic-Driven Control
+Run with no monitor over SSH, on a Jetson, or via `ros2 launch` — and control every action (`start`, `pause`, `optimize`, `clean_ghosts`, `save_map`, hot-switching YAML profiles) straight over ROS 2 topics:
+
+![Headless ROS 2 Terminal Session](docs/images/headless_terminal.svg)
+
+### 2. Native RViz2 & TF2 Out of the Box
+One launch command brings up the headless mapper, full REP-105 TF tree (`map → odom → base_link → livox_frame`), and a preconfigured RViz2 workspace:
+
+```bash
+ros2 launch livox_mapping mapping.launch.py rviz:=true
+```
+
+![Live RViz2 Visualization with Livox Mid-360](docs/images/rviz2_ros2_live.png)
+
+### 3. How It Works
+
+![Livox_Mapping System Architecture](docs/images/architecture.svg)
+
+---
+
+## Quick Start (3 Steps)
+
+### Step 1 — Install Prerequisites (Ubuntu 22.04 + ROS 2 Humble)
 ```bash
 sudo apt update
 sudo apt install -y build-essential cmake pkg-config libclang-dev libgtk-3-dev libgl1-mesa-dev
 ```
-*(For pure headless builds on robots/servers, `libgtk-3-dev` and `libgl1-mesa-dev` are not required.)*
+*(Building pure headless for a robot/server? You can skip `libgtk-3-dev` and `libgl1-mesa-dev`.)*
 
-If you don't already have Rust (≥ 1.85, edition 2024):
+Need Rust (≥ 1.85)?
 ```bash
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source "$HOME/.cargo/env"
 ```
 
-### 2. Build
+### Step 2 — Build & Install
 ```bash
 source /opt/ros/humble/setup.bash
 ./Build.sh --colcon
-```
-
-Build flags:
-- `./Build.sh` — build full ROS 2 + Vulkan 3D GUI release binary (`ros2,gui`).
-- `./Build.sh --test` — run all 50 workspace unit tests before building.
-- `./Build.sh --headless` — compile pure headless ROS 2 binary (no GTK3 / Vulkan GUI dependencies).
-- `./Build.sh --no-ros2` — compile standalone GUI without ROS 2 bindings.
-- `./Build.sh --colcon` — also build & install the `ros2/` `ament_cmake` package so `ros2 launch livox_mapping ...` and `ros2` shell tab-completion work!
-
-### 3. Install
-Places the compiled `Livox_Mapping` executable directly in the main folder of this repository (no desktop or menu links created) and prepares `maps/`, `logs/`, and `profiles/`:
-```bash
 ./Install.sh
 ```
+This compiles the optimized binary, builds the `ros2/` package, and places `./Livox_Mapping` right in the repository root (no desktop/menu clutter).
 
-### 4. Shell Setup & Tab-Completion (Bash, Zsh, Fish, POSIX `sh`)
-Portable scripts in [`scripts/shell/`](scripts/shell/) auto-load ROS 2, overlay the local `livox_mapping` colcon package, enable `ros2` autocomplete (including Fish 3.3+ compatibility), and add dynamic `--profile` / `profile=` tab-completion for `./Livox_Mapping`:
+> **Other build modes:**
+> - `./Build.sh --test` — run all 50 unit tests before building
+> - `./Build.sh --headless` — compile pure headless ROS 2 binary (no GTK3 / Vulkan needed)
+> - `./Build.sh --no-ros2` — standalone GUI without ROS 2
 
-| Shell | One-Time Current Session | Persist Automatically |
+### Step 3 — Plug In Your Mid-360 & Run
+Connect the Mid-360 via Ethernet (its `host_ip: "auto"` setting automatically finds your `192.168.1.x` Ethernet port!). Hold the sensor **still for 1–2 seconds** at startup until `TRACKING OK` appears.
+
+```bash
+# Headless ROS 2 node (default — uses config.yaml)
+./Livox_Mapping
+
+# Pick a specific YAML profile on the fly
+./Livox_Mapping profile=indoor_high_detail.yaml
+
+# Open the live Vulkan 3D GUI alongside ROS 2
+./Livox_Mapping --gui
+
+# Launch with preconfigured RViz2
+ros2 launch livox_mapping mapping.launch.py rviz:=true
+
+# Quick 5-second hardware check (verifies packets, IMU, HW clock)
+./Livox_Mapping --diag
+```
+
+---
+
+## Shell Setup & Tab-Completion
+
+Portable scripts in [`scripts/shell/`](scripts/shell/) load ROS 2, overlay `livox_mapping`, enable `ros2` tab-completion (including Ubuntu 22.04 Fish 3.3+), and autocomplete `--profile` / `profile=` directly from your `profiles/` folder:
+
+| Shell | Try in Current Terminal | Enable Permanently |
 |---|---|---|
 | **Bash** | `source scripts/shell/setup.bash` | `./Install.sh --shell bash` |
 | **Zsh** | `source scripts/shell/setup.zsh` | `./Install.sh --shell zsh` |
 | **Fish** | `source scripts/shell/setup.fish` | `./Install.sh --shell fish` |
 | **POSIX `sh` / `dash`** | `. scripts/shell/setup.sh` | *(for systemd / Docker / CI)* |
 
-*(Or run `./Install.sh --shell` to auto-detect your current `$SHELL`.)*
+*(Or simply run `./Install.sh --shell` to auto-detect your current shell.)*
 
 ---
 
-## Running `Livox_Mapping`
+## YAML Config & Profiles
 
-### Headless ROS 2 Node (Default)
-```bash
-source /opt/ros/humble/setup.bash
-./Livox_Mapping
-```
+Every single YAML file is commented inline so you can edit it without guessing:
 
-Override profile, mode, or config on the command line (temporary — never overwrites `config.yaml`):
-```bash
-./Livox_Mapping profile=indoor_high_detail.yaml
-./Livox_Mapping --config config.yaml --profile outdoor_fast.yaml --mode mapping
-./Livox_Mapping --headless --mode sim                   # Offline simulation test
-./Livox_Mapping --input ros2_topics                     # Subscribe to ROS 2 bag/driver topics
-./Livox_Mapping --list-profiles                         # List all YAML profiles in profiles/
-./Livox_Mapping --diag                                  # 5-second Mid-360 hardware packet check
-```
+- **[`config.yaml`](config.yaml)** — *Environment settings*: active `profile`, headless/GUI mode, `host_ip: "auto"`, save directory & format (`ply_binary`, `pcd_binary`, `xyz`), `logs/` verbosity, and all ROS 2 topic/frame names.
+- **[`profiles/`](profiles/)** — *LiDAR, IMU, FAST-LIO2, SLAM & Ray-Carving settings*:
 
-### With Vulkan 3D GUI
-```bash
-source /opt/ros/humble/setup.bash
-./Livox_Mapping --gui
-```
-
-### Via `ros2 launch` (+ Optional RViz2)
-After `./Build.sh --colcon` (recommended — enables full `ros2` tab-completion!):
-```bash
-source ros2/install/setup.bash
-ros2 launch livox_mapping mapping.launch.py rviz:=true
-ros2 launch livox_mapping mapping.launch.py profile:=indoor_high_detail.yaml rviz:=true
-```
-Or directly from the repo root without colcon:
-```bash
-ros2 launch ros2/launch/mapping.launch.py profile:=balanced_mid360.yaml rviz:=true
-```
-
----
-
-## YAML Configuration & Profiles
-
-### Master Config: [`config.yaml`](config.yaml)
-Every section and field is commented inline. Change one line to switch profiles:
-```yaml
-profile: "balanced_mid360.yaml"
-profiles_dir: "./profiles"
-
-runtime:
-  headless: true           # false -> open Vulkan 3D GUI
-  auto_start: true         # false -> boot idle and wait for ROS 2 `start`
-  mode: "mapping"          # "mapping" | "preview" | "sim"
-  input_source: "livox_sdk2" # "livox_sdk2" | "ros2_topics"
-
-network:
-  host_ip: "auto"          # Auto-detects active wired 192.168.1.x interface (or pin e.g. "192.168.1.1")
-```
-
-### Default Profiles in [`profiles/`](profiles/)
-| Profile | Output Voxel | Tracking Voxel | Best For |
+| Profile | Map Detail | Tracking Voxel | Best For |
 |---|---|---|---|
-| [`profiles/indoor_high_detail.yaml`](profiles/indoor_high_detail.yaml) | `0.04 m` | `0.20 m` | Rooms, corridors, detailed architectural scans |
-| [`profiles/balanced_mid360.yaml`](profiles/balanced_mid360.yaml) | `0.08 m` | `0.30 m` | General handheld / mobile-robot indoor & mixed mapping |
-| [`profiles/outdoor_fast.yaml`](profiles/outdoor_fast.yaml) | `0.15 m` | `0.50 m` | Large outdoor areas, fast UGVs, Jetson / RPi |
-| [`profiles/custom_template.yaml`](profiles/custom_template.yaml) | `0.08 m` | `0.30 m` | Annotated starter template for your own custom profiles |
+| [`indoor_high_detail.yaml`](profiles/indoor_high_detail.yaml) | **4 cm** | 20 cm | Rooms, labs, buildings, detailed indoor scans |
+| [`balanced_mid360.yaml`](profiles/balanced_mid360.yaml) | **8 cm** | 30 cm | General handheld & mobile-robot mapping *(default)* |
+| [`outdoor_fast.yaml`](profiles/outdoor_fast.yaml) | **15 cm** | 50 cm | Large outdoor areas, UGVs/drones, Jetson & RPi 5 |
+| [`custom_template.yaml`](profiles/custom_template.yaml) | **8 cm** | 30 cm | Copy this to create your own custom profile |
+
+Create your own profile in seconds:
+```bash
+cp profiles/custom_template.yaml profiles/my_robot.yaml
+# Edit profiles/my_robot.yaml, then run:
+./Livox_Mapping profile=my_robot.yaml
+```
 
 ---
 
-## ROS 2 Topics, TF2 & Topic-Driven Control
+## ROS 2 Topics & Control
 
-All topics default under `/livox_mapping/...` (fully customizable in `config.yaml`).
+<details open>
+<summary><strong>Control Everything via ROS 2 Topics (click to expand/collapse)</strong></summary>
 
-### Published Data Topics
-| Topic | Type | Description |
-|---|---|---|
-| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | Undistorted per-scan LiDAR points in `livox_frame` |
-| `/livox_mapping/cloud_registered` | `sensor_msgs/PointCloud2` | World-aligned per-scan points in `map` frame |
-| `/livox_mapping/map_cloud` | `sensor_msgs/PointCloud2` | Accumulated dense global 3D map in `map` frame |
-| `/livox_mapping/imu` | `sensor_msgs/Imu` | Mid-360 IMU stream in `livox_frame` (SI m/s² & rad/s) |
-| `/livox_mapping/odometry` | `nav_msgs/Odometry` | 6-DoF pose & velocity in `map` / `base_link` |
-| `/livox_mapping/pose` | `geometry_msgs/PoseStamped` | Current sensor pose in `map` frame |
-| `/livox_mapping/path` | `nav_msgs/Path` | Full SLAM trajectory in `map` frame |
-| `/livox_mapping/loop_closures` | `visualization_msgs/MarkerArray` | Loop-closure links & nodes for RViz2 |
-| `/livox_mapping/status_text` | `std_msgs/String` | Live tracking state & JSON telemetry summary |
-| `/livox_mapping/status` | `diagnostic_msgs/DiagnosticArray` | Structured health, residual, KF, loops, drops |
-| `/livox_mapping/cmd/ack` | `std_msgs/String` | Command execution acknowledgment (`ok: ...` / `err: ...`) |
-| `/tf` & `/tf_static` | `tf2_msgs/TFMessage` | REP-105 tree: `map -> odom -> base_link -> livox_frame` |
-
-### Control Topics (`ros2 topic pub`)
 ```bash
 # Lifecycle & SLAM actions: start | stop | pause | resume | clear | optimize | clean_ghosts | relocalize | save | shutdown
-ros2 topic pub --once /livox_mapping/cmd/control std_msgs/msg/String "{data: 'pause'}"
-ros2 topic pub --once /livox_mapping/cmd/control std_msgs/msg/String "{data: 'resume'}"
-ros2 topic pub --once /livox_mapping/cmd/control std_msgs/msg/String "{data: 'optimize'}"
-ros2 topic pub --once /livox_mapping/cmd/control std_msgs/msg/String "{data: 'clean_ghosts'}"
+ros2 topic pub --once /livox_mapping/cmd/control  std_msgs/msg/String "{data: 'pause'}"
+ros2 topic pub --once /livox_mapping/cmd/control  std_msgs/msg/String "{data: 'resume'}"
+ros2 topic pub --once /livox_mapping/cmd/control  std_msgs/msg/String "{data: 'optimize'}"
+ros2 topic pub --once /livox_mapping/cmd/control  std_msgs/msg/String "{data: 'clean_ghosts'}"
 
-# Switch YAML profile dynamically (restarts cleanly if running)
-ros2 topic pub --once /livox_mapping/cmd/profile std_msgs/msg/String "{data: 'indoor_high_detail.yaml'}"
+# Hot-switch YAML profile at runtime
+ros2 topic pub --once /livox_mapping/cmd/profile  std_msgs/msg/String "{data: 'indoor_high_detail.yaml'}"
 
-# Save map to default folder (empty string) or a custom path
+# Save map ("" = auto-timestamped in maps/, or pass a custom path)
 ros2 topic pub --once /livox_mapping/cmd/save_map std_msgs/msg/String "{data: '/tmp/my_map.ply'}"
 
-# Switch mode: mapping | preview | sim
-ros2 topic pub --once /livox_mapping/cmd/mode std_msgs/msg/String "{data: 'mapping'}"
+# Patch any YAML parameter live (applied on next start/restart)
+ros2 topic pub --once /livox_mapping/cmd/param    std_msgs/msg/String "{data: 'lio.dense_map_voxel: 0.05'}"
 
-# Live YAML parameter patch (applied on next start/restart)
-ros2 topic pub --once /livox_mapping/cmd/param std_msgs/msg/String "{data: 'lio.dense_map_voxel: 0.05'}"
-
-# Watch command acknowledgments
+# Watch acknowledgments ("ok: ..." / "err: ...")
 ros2 topic echo /livox_mapping/cmd/ack
 ```
 
-All lifecycle actions are also exposed as `std_srvs/srv/Trigger` services under `/livox_mapping/{start,stop,pause,resume,clear,optimize,clean_ghosts,relocalize,save_map}`.
+All lifecycle actions are also available as `std_srvs/srv/Trigger` services under `/livox_mapping/{start,stop,pause,resume,clear,optimize,clean_ghosts,relocalize,save_map}`.
 
----
+</details>
 
-## Repository Structure
+<details>
+<summary><strong>Published Data Topics & TF2 Tree (12 streams)</strong></summary>
+
+| Topic | Type | Description |
+|---|---|---|
+| `/livox_mapping/map_cloud` | `sensor_msgs/PointCloud2` | Accumulated dense global 3D map (`map` frame) |
+| `/livox_mapping/cloud_registered` | `sensor_msgs/PointCloud2` | Per-scan registered cloud (`map` frame, 10 Hz) |
+| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | Raw undistorted scan (`livox_frame`, optional) |
+| `/livox_mapping/imu` | `sensor_msgs/Imu` | Mid-360 IMU in SI m/s² & rad/s (200 Hz) |
+| `/livox_mapping/odometry` | `nav_msgs/Odometry` | 6-DoF pose & linear velocity (`map → base_link`) |
+| `/livox_mapping/pose` | `geometry_msgs/PoseStamped` | Current sensor pose (`map` frame) |
+| `/livox_mapping/path` | `nav_msgs/Path` | Full optimized SLAM trajectory |
+| `/livox_mapping/loop_closures` | `visualization_msgs/MarkerArray` | Loop-closure links & nodes for RViz2 |
+| `/livox_mapping/status_text` | `std_msgs/String` | Live JSON telemetry snapshot |
+| `/livox_mapping/status` | `diagnostic_msgs/DiagnosticArray` | Structured ROS 2 health diagnostics |
+| `/livox_mapping/cmd/ack` | `std_msgs/String` | Command execution responses |
+| `/tf` & `/tf_static` | `tf2_msgs/TFMessage` | REP-105 tree: `map → odom → base_link → livox_frame` |
+
+*Replay `ros2 bag` recordings by running `./Livox_Mapping --input ros2_topics` (subscribes to `/livox/lidar` & `/livox/imu` by default).*
+
+</details>
+
+<details>
+<summary><strong>Repository Layout</strong></summary>
 
 ```text
 Livox_Mapping/
-├── Build.sh                       # ROS 2 + Rust release build (--test, --headless, --no-ros2, --colcon)
-├── Install.sh                     # Places ./Livox_Mapping executable in repo root + dirs
-├── config.yaml                    # Master environment YAML configuration (fully commented)
+├── Build.sh                       # Build script (--test, --headless, --no-ros2, --colcon)
+├── Install.sh                     # Installs ./Livox_Mapping in repo root (+ optional --shell)
+├── config.yaml                    # Master environment YAML config (commented inline)
+├── profiles/                      # LiDAR / IMU / SLAM YAML profiles (commented inline)
 ├── docs/
-│   └── GUIDE.md                   # Deep-dive ROS 2, YAML tuning, ros2 bag, systemd & troubleshooting guide
-├── profiles/                      # Pointcloud / IMU / SLAM parameter profiles (fully commented)
-│   ├── indoor_high_detail.yaml
-│   ├── balanced_mid360.yaml
-│   ├── outdoor_fast.yaml
-│   └── custom_template.yaml
-├── logs/                          # Runtime session logs (gitignored)
-├── maps/                          # Exported 3D maps & trajectories (gitignored)
-├── ros2/                          # Standard ROS 2 ament_cmake package
-│   ├── package.xml
-│   ├── CMakeLists.txt
-│   ├── launch/mapping.launch.py
-│   └── rviz/livox_mapping.rviz
-├── scripts/shell/                 # Portable shell setup + autocomplete (Bash, Zsh, Fish, sh)
-│   ├── setup.bash
-│   ├── setup.zsh
-│   ├── setup.fish
-│   └── setup.sh
+│   ├── GUIDE.md                   # Complete tuning, QoS, ros2 bag, systemd & troubleshooting guide
+│   └── images/                    # Live GUI, RViz2, headless terminal & architecture visuals
+├── ros2/                          # Standard ROS 2 ament_cmake package (launch + RViz2)
+├── scripts/shell/                 # Bash, Zsh, Fish & POSIX sh setup + tab-completion
+├── logs/                          # Auto-pruned session logs (gitignored)
+├── maps/                          # Exported PLY/PCD/XYZ maps & trajectories (gitignored)
 ├── crates/fast-lio/               # Core FAST-LIO2 library
-└── src/
-    ├── main.rs                    # CLI, headless runner (SIGINT/SIGTERM), optional Vulkan GUI
-    ├── config.rs                  # YAML EnvConfig + ProfileConfig + auto host_ip + ephemeral SDK2 JSON
-    ├── logging.rs                 # Dual terminal + logs/*.log tracing setup & pruning
-    ├── ros2_bridge.rs             # Native r2r DDS publishers, TF2, control topics & services
-    ├── engine.rs                  # Livox-SDK2 / ROS 2 input / Sim workers & unified control dispatch
-    ├── slam_backend.rs            # Multi-scan keyframes, Scan Context, ICP, SE(3) PGO, relocalizer
-    ├── dynamic_filter.rs          # 3D Free-Space Ray-Carving moving-object cleanup
-    ├── renderer.rs                # Vulkan (wgpu) 3D renderer (feature = "gui")
-    ├── io.rs                      # PCD / PLY (ASCII & Binary), XYZ, and pos_log.txt I/O
-    └── ui.rs                      # Optional ZED-style GUI with YAML profile selector (feature = "gui")
+└── src/                           # Rust engine, SLAM backend, ray-carving, r2r bridge & Vulkan GUI
 ```
+
+</details>
 
 ---
 
-## Attribution & License
+## Documentation & Attribution
 
+- **[docs/GUIDE.md](docs/GUIDE.md)** — Complete parameter tuning cheat sheet, ROS 2 QoS reference, `ros2 bag` record/replay, multi-robot namespacing, systemd service template, and troubleshooting.
 - Core FAST-LIO2 Rust port in `crates/fast-lio` is based on [DoraCN/FAST-LIO](https://github.com/DoraCN/FAST-LIO) (MIT OR Apache-2.0), ported from [hku-mars/FAST_LIO](https://github.com/hku-mars/FAST_LIO).
-- Livox Mid-360 hardware communication uses [Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2) via the `livox-sdk2` crate.
-- Native ROS 2 Humble bindings use [`r2r`](https://github.com/sequenceplanner/r2r).
+- Livox Mid-360 hardware communication uses [Livox-SDK2](https://github.com/Livox-SDK/Livox-SDK2) via `livox-sdk2`; native ROS 2 Humble bindings use [`r2r`](https://github.com/sequenceplanner/r2r).
