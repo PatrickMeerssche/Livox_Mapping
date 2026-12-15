@@ -1,0 +1,35 @@
+[workspace]
+members = [".", "crates/fast-lio"]
+
+[package]
+name = "Livox_Mapping"
+version = "0.1.0"
+edition = "2024"
+description = "ZED-style standalone 3D LiDAR-Inertial Mapping GUI for Livox Mid-360 (Livox-SDK2 + FAST-LIO2 + Vulkan, no ROS)"
+
+[[bin]]
+name = "Livox_Mapping"
+path = "src/main.rs"
+
+[dependencies]
+fast-lio = { path = "crates/fast-lio" }
+livox-sdk2 = "0.1"
+nalgebra = "0.33"
+
+eframe = { version = "0.31", default-features = false, features = [
+    "accesskit",
+    "default_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+bytemuck = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
+chrono = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

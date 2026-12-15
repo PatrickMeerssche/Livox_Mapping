@@ -1,0 +1,11 @@
+[package]
+name = "fast-lio"
+version = "0.1.1"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Rust port of FAST-LIO2: fast LiDAR-inertial odometry (with link-drop dt guard & relocalization)"
+repository = "https://github.com/DoraCN/FAST-LIO"
+readme = "README.md"
+
+[dependencies]
+nalgebra = "0.33"
