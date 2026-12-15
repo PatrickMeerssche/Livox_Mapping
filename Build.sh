@@ -116,7 +116,7 @@ fi
 
 # 4. Locate libclang for livox-sdk2-sys and r2r bindgen; fall back to local download (no sudo) if missing
 LDCONFIG_OUT="$(ldconfig -p 2>/dev/null || true)"
-if ! grep -Fq "libclang" <<<"$LDCONFIG_OUT"; then
+if ! grep -Eq 'libclang(-[0-9]+)?\.so' <<<"$LDCONFIG_OUT"; then
   echo "System libclang not found — using local libclang in .build_deps/ (no sudo needed)..."
   MULTIARCH="$(dpkg-architecture -qDEB_HOST_MULTIARCH 2>/dev/null || echo "x86_64-linux-gnu")"
   DEPS_DIR="$REPO_DIR/.build_deps"
@@ -172,7 +172,7 @@ if [[ "$RUN_COLCON" -eq 1 ]]; then
   echo "Building ROS 2 ament_cmake package in ros2/..."
   (
     cd "$REPO_DIR/ros2"
-    colcon build --packages-select livox_mapping
+    colcon build --symlink-install --packages-select livox_mapping
   )
   echo "Source colcon overlay with: source $REPO_DIR/ros2/install/setup.bash"
 fi

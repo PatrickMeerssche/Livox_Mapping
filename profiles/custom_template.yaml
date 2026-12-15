@@ -42,7 +42,7 @@ sensor:
 # 2. FAST-LIO2 ODOMETRY, MAPPING & IMU/EXTRINSICS
 # -----------------------------------------------------------------------------
 lio:
-  # LiDAR scan model: "Avia" (Mid-360 / Avia), "Velodyne", "Ouster"
+  # LiDAR scan model: "Avia" (Mid-360 / Avia), "Velo16", "Oust64", "Marsim"
   lidar_type: "Avia"
   feature_extract_enable: false  # Keep false for FAST-LIO2 direct registration
 
@@ -89,14 +89,16 @@ lio:
   time_sync_en: false
   time_offset_lidar_to_imu: 0.0
 
-  # Rigid LiDAR-to-IMU extrinsic transform (Mid-360 factory values below).
-  # If you mount the Mid-360 upside-down or rotated relative to base_link, adjust TF or
-  # extrinsic_r (3x3 row-major) accordingly.
+  # Rigid LiDAR-to-IMU extrinsic transform INSIDE the Mid-360 housing (factory values below).
+  # IMPORTANT: Do NOT modify these for external robot mounting orientation — publish your
+  # robot's mounting transform on TF2 instead so internal LiDAR-IMU calibration stays intact.
   extrinsic_t: [-0.011, -0.02329, 0.04412]
   extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
 
   # Max IEKF Gauss-Newton iterations per scan (3–5; 4 is recommended).
   max_iteration: 4
+  # Divergence guard max expected platform speed (m/s): 5.0 indoor, 8.0 balanced, 25.0 outdoor.
+  max_speed_mps: 8.0
 
 # -----------------------------------------------------------------------------
 # 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)

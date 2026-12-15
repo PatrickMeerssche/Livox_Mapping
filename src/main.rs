@@ -71,8 +71,16 @@ fn parse_cli() -> CliArgs {
             i += 1;
             continue;
         }
+        // Skip standard ROS 2 launch remapping arguments (`--ros-args ... --`) without dropping trailing flags
         if arg == "--ros-args" {
-            break;
+            i += 1;
+            while i < raw.len() && raw[i] != "--" {
+                i += 1;
+            }
+            if i < raw.len() && raw[i] == "--" {
+                i += 1;
+            }
+            continue;
         }
         match arg.as_str() {
             "-h" | "--help" => {
@@ -163,19 +171,12 @@ fn parse_cli() -> CliArgs {
     out
 }
 
-fn run_headless(mut cfg: AppConfig, mut ros2: Ros2Bridge) {
-    let shutdown = Arc::new(AtomicBool::new(false));
-    let sh_sig = shutdown.clone();
-    if let Err(e) = ctrlc::set_handler(move || {
-        tracing::warn!("Signal received (SIGINT/SIGTERM) — finalizing map and shutting down...");
-        sh_sig.store(true, Ordering::SeqCst);
-    }) {
-        tracing::warn!("Could not install SIGINT/SIGTERM handler: {e}");
-    }
-
+fn run_headless(mut cfg: AppConfig, mut ros2: Ros2Bridge, shutdown: Arc<AtomicBool>) {
     let mut engine = MappingEngine::new(ros2.handle.clone());
+    let mut auto_started = false;
     if cfg.env.runtime.auto_start {
         engine.start_configured_mode(cfg.clone());
+        auto_started = true;
     } else {
         tracing::info!(
             "Headless node ready (auto_start=false). Publish 'start' to {} to begin mapping.",
@@ -183,33 +184,40 @@ fn run_headless(mut cfg: AppConfig, mut ros2: Ros2Bridge) {
         );
     }
 
-    let status_interval = Duration::from_secs_f64(
-        (1.0 / cfg.env.ros2.rates.status_hz.clamp(0.2, 10.0)).max(0.1),
-    );
-    let telem_interval = Duration::from_secs_f64(
-        cfg.env.logging.telemetry_interval_secs.clamp(0.5, 60.0),
-    );
     let mut last_status = Instant::now();
     let mut last_telem = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
-        let _ = engine.is_running();
+        let running = engine.is_running();
 
-        // Drain ROS 2 control commands
-        while let Ok(cmd) = ros2.cmd_rx.try_recv() {
-            let (stop_app, ack) = engine.dispatch_control_command(&mut cfg, cmd);
+        // Exit cleanly after a timed capture (`auto_stop_enabled: true`) finishes in headless mode
+        if auto_started && !running && cfg.profile.sensor.auto_stop_enabled {
+            tracing::info!("Timed auto-stop session completed — exiting headless node cleanly.");
+            break;
+        }
+
+        // Drain ROS 2 control commands (topics + std_srvs/Trigger services)
+        while let Ok(req) = ros2.cmd_rx.try_recv() {
+            let (stop_app, ack) = engine.dispatch_control_command(&mut cfg, req.cmd.clone());
             tracing::info!("Command result: {ack}");
+            req.respond(ack);
             if stop_app {
                 shutdown.store(true, Ordering::SeqCst);
                 break;
             }
         }
 
+        let status_interval = Duration::from_secs_f64(
+            (1.0 / cfg.env.ros2.rates.status_hz.clamp(0.2, 10.0)).max(0.1),
+        );
         if last_status.elapsed() >= status_interval {
             last_status = Instant::now();
             engine.publish_ros2_status(&cfg.env.profile);
         }
 
+        let telem_interval = Duration::from_secs_f64(
+            cfg.env.logging.telemetry_interval_secs.clamp(0.5, 60.0),
+        );
         if last_telem.elapsed() >= telem_interval {
             last_telem = Instant::now();
             let (mode, t) = {
@@ -250,7 +258,11 @@ fn run_headless(mut cfg: AppConfig, mut ros2: Ros2Bridge) {
 }
 
 #[cfg(feature = "gui")]
-fn run_gui(cfg: AppConfig, ros2: Ros2Bridge) -> Result<(), String> {
+fn run_gui(
+    cfg: AppConfig,
+    ros2: Ros2Bridge,
+    shutdown: Arc<AtomicBool>,
+) -> Result<(), String> {
     use eframe::egui;
     use eframe::egui_wgpu::{wgpu, WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
 
@@ -286,7 +298,7 @@ fn run_gui(cfg: AppConfig, ros2: Ros2Bridge) -> Result<(), String> {
     eframe::run_native(
         "Livox_Mapping",
         options,
-        Box::new(move |cc| Ok(Box::new(ui::LivoxMappingApp::new(cc, cfg, ros2)))),
+        Box::new(move |cc| Ok(Box::new(ui::LivoxMappingApp::new(cc, cfg, ros2, shutdown)))),
     )
     .map_err(|e| format!("GUI error: {e}"))
 }
@@ -357,6 +369,15 @@ fn main() {
         return;
     }
 
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sh_sig = shutdown.clone();
+    if let Err(e) = ctrlc::set_handler(move || {
+        tracing::warn!("Signal received (SIGINT/SIGTERM) — finalizing map and shutting down...");
+        sh_sig.store(true, Ordering::SeqCst);
+    }) {
+        tracing::warn!("Could not install SIGINT/SIGTERM handler: {e}");
+    }
+
     let ros2 = match Ros2Bridge::start(&cfg) {
         Ok(b) => b,
         Err(e) => {
@@ -367,11 +388,11 @@ fn main() {
     };
 
     if cfg.env.runtime.headless {
-        run_headless(cfg, ros2);
+        run_headless(cfg, ros2, shutdown);
     } else {
         #[cfg(feature = "gui")]
         {
-            if let Err(e) = run_gui(cfg, ros2) {
+            if let Err(e) = run_gui(cfg, ros2, shutdown) {
                 tracing::error!("{e}");
                 std::process::exit(1);
             }
@@ -379,7 +400,7 @@ fn main() {
         #[cfg(not(feature = "gui"))]
         {
             tracing::warn!("Binary compiled without `gui` feature — running in headless mode.");
-            run_headless(cfg, ros2);
+            run_headless(cfg, ros2, shutdown);
         }
     }
 }

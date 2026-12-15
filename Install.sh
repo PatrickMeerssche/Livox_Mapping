@@ -39,9 +39,9 @@ done
 RELEASE_BIN="$REPO_DIR/target/release/Livox_Mapping"
 OUT_BIN="$REPO_DIR/Livox_Mapping"
 
-# Build first if the release binary does not exist yet
-if [[ ! -x "$RELEASE_BIN" ]]; then
-  echo "Release binary not found — running ./Build.sh first..."
+# Build first if the release binary does not exist yet OR explicit Build.sh flags were passed
+if [[ ! -x "$RELEASE_BIN" || ${#BUILD_ARGS[@]} -gt 0 ]]; then
+  echo "Running ./Build.sh ${BUILD_ARGS[*]}..."
   "$REPO_DIR/Build.sh" "${BUILD_ARGS[@]}"
 fi
 

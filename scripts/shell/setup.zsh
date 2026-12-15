@@ -70,7 +70,7 @@ if [[ -o interactive ]]; then
       '--list-profiles[List available YAML profiles and exit]' \
       '--diag[Run 5-second Mid-360 hardware diagnostic]' \
       '(-h --help)'{-h,--help}'[Show help message]' \
-      '*:profile override:(profile=)'
+      '*:profile override:compadd -S "" profile='
   }
 
   compdef _livox_mapping_complete_zsh Livox_Mapping ./Livox_Mapping

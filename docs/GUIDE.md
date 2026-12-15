@@ -101,13 +101,13 @@ Any omitted key in a custom profile automatically inherits safe Mid-360 defaults
 | Topic | Message Type | QoS | Rate | Frame | Description |
 |---|---|---|---|---|---|
 | `/livox_mapping/cloud_registered` | `sensor_msgs/PointCloud2` | SensorData (BestEffort) | 10 Hz | `map` | Per-scan motion-undistorted registered cloud (`x,y,z,intensity`) |
-| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | SensorData (BestEffort) | 10 Hz* | `livox_frame` | Raw scan (*enabled when `ros2.rates.publish_raw_cloud: true`) |
-| `/livox_mapping/map_cloud` | `sensor_msgs/PointCloud2` | Reliable | `map_cloud_hz` (1 Hz) | `map` | Full accumulated dense 3D map |
-| `/livox_mapping/imu` | `sensor_msgs/Imu` | SensorData (BestEffort) | 200 Hz | `livox_frame` | Mid-360 IMU in SI (`m/s^2`, `rad/s`) |
-| `/livox_mapping/odometry` | `nav_msgs/Odometry` | Reliable | 10 Hz | `map` → `base_link` | 6-DoF pose & linear velocity |
+| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | SensorData (BestEffort) | 10 Hz* | `livox_frame` | Raw pre-undistortion scan (*when `ros2.rates.publish_raw_cloud: true`) |
+| `/livox_mapping/map_cloud` | `sensor_msgs/PointCloud2` | Reliable + TransientLocal | `map_cloud_hz` (1 Hz) | `map` | Full accumulated dense 3D map (latched for late RViz2 joins) |
+| `/livox_mapping/imu` | `sensor_msgs/Imu` | SensorData (BestEffort) | 200 Hz | `base_link` | Mid-360 IMU in SI (`m/s^2`, `rad/s`) |
+| `/livox_mapping/odometry` | `nav_msgs/Odometry` | Reliable | 10 Hz | `map` → `base_link` | 6-DoF pose (`map`) & body-frame twist (`base_link`) |
 | `/livox_mapping/pose` | `geometry_msgs/PoseStamped` | Reliable | 10 Hz | `map` | 6-DoF sensor pose |
 | `/livox_mapping/path` | `nav_msgs/Path` | Reliable | 1–10 Hz | `map` | Full SLAM trajectory (updated after PGO) |
-| `/livox_mapping/loop_closures` | `visualization_msgs/MarkerArray` | Reliable | On loop/PGO | `map` | Green loop-closure links & keyframe markers |
+| `/livox_mapping/loop_closures` | `visualization_msgs/MarkerArray` | Reliable + TransientLocal | On loop/PGO | `map` | Green loop-closure links & keyframe markers (latched) |
 | `/livox_mapping/status` | `diagnostic_msgs/DiagnosticArray` | Reliable | `status_hz` (2 Hz) | — | Standard ROS 2 diagnostics (`OK`/`WARN`/`ERROR`) |
 | `/livox_mapping/status_text` | `std_msgs/String` | Reliable | `status_hz` (2 Hz) | — | Compact JSON telemetry snapshot |
 | `/livox_mapping/cmd/ack` | `std_msgs/String` | Reliable | On command | — | `"ok: ..."` or `"err: ..."` response for every control message |
@@ -140,7 +140,7 @@ ros2 service call /livox_mapping/save_map     std_srvs/srv/Trigger "{}"
 ### Multi-Robot Namespacing
 Set `ros2.namespace: "/robot1"` in `config.yaml`:
 - Node becomes `/robot1/livox_mapping`
-- All `~/` topics automatically expand to `/robot1/map_cloud`, `/robot1/odometry`, `/robot1/cmd/control`, etc.
+- All `~/` topics automatically expand per ROS 2 private-topic rules to `/robot1/livox_mapping/map_cloud`, `/robot1/livox_mapping/odometry`, `/robot1/livox_mapping/cmd/control`, etc.
 
 ### Recording & Replaying `ros2 bag`
 Record raw data from `Livox_Mapping` (set `ros2.rates.publish_raw_cloud: true` in `config.yaml`):
@@ -191,7 +191,7 @@ Every supported shell has a ready-to-use script in [`scripts/shell/`](../scripts
   *(Note: On Ubuntu 22.04's Fish 3.3.1, third-party `kpbaks/ros2.fish` uses Fish 3.5's `path basename` builtin which fails on `ros2 launch`. Our `scripts/shell/setup.fish` uses portable POSIX `basename` and works out of the box without any Fish plugin.)*
 - **POSIX `sh` / `dash` / Docker / systemd:**
   ```sh
-  . /path/to/Livox_Mapping/scripts/shell/setup.sh
+  LIVOX_MAPPING_DIR=/path/to/Livox_Mapping . "$LIVOX_MAPPING_DIR/scripts/shell/setup.sh"
   ```
 - **Note on `ros2 daemon`:** If newly launched topics don't show up in tab-completion immediately, restart the ROS 2 discovery daemon:
   ```bash
@@ -241,7 +241,7 @@ TELEM mode=MAPPING (MID-360) health=TRACKING OK t=12.4s pts=68412 kf=14 loops=1 
 ```
 - `health`: `INITIALIZING` (hold still 1–2 s) → `TRACKING OK` → `RELOCALIZING` (auto-recovering) / `DEGRADED` / `LINK LOST`.
 - `res`: Mean point-to-plane ICP residual (`1.0–2.5 cm` is typical indoors on Mid-360; `> 8 cm` indicates rapid motion or occlusion).
-- `drops`: Ethernet packet gaps `> 1.5 s`. If `drops > 0`, check your RJ45 cable latch or PoE/power adapter.
+- `drops`: Ethernet packet gaps `> 0.6 s`. If `drops > 0`, check your RJ45 cable latch or PoE/power adapter.
 - `clean`: Dynamic ghost voxels erased by 3D free-space ray-carving.
 
 ---

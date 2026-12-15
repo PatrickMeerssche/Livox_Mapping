@@ -262,9 +262,34 @@ impl DynamicVoxelMap {
         }
 
         let mut removed = 0usize;
+        let mut extrema_evicted = false;
         for key in to_evict {
+            if let Some(meta) = self.voxels.get(&key) {
+                let z = self.points[meta.idx].z;
+                if (z - self.z_min).abs() < 1e-4 || (z - self.z_max).abs() < 1e-4 {
+                    extrema_evicted = true;
+                }
+            }
             if self.evict_voxel(key) {
                 removed += 1;
+            }
+        }
+        if extrema_evicted {
+            if self.points.is_empty() {
+                self.z_min = f32::INFINITY;
+                self.z_max = f32::NEG_INFINITY;
+            } else {
+                let (mut mn, mut mx) = (f32::INFINITY, f32::NEG_INFINITY);
+                for p in &self.points {
+                    if p.z < mn {
+                        mn = p.z;
+                    }
+                    if p.z > mx {
+                        mx = p.z;
+                    }
+                }
+                self.z_min = mn;
+                self.z_max = mx;
             }
         }
         removed

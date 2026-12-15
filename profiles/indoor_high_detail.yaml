@@ -92,6 +92,8 @@ lio:
 
   # Max Gauss-Newton IEKF iterations per scan (4 = high precision, 3 = faster on low-power CPUs).
   max_iteration: 4
+  # Divergence guard max expected platform speed (m/s): 5.0 indoor, 8.0 balanced, 25.0 outdoor vehicles.
+  max_speed_mps: 5.0
 
 # -----------------------------------------------------------------------------
 # 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)

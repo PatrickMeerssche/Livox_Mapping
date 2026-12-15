@@ -56,11 +56,14 @@ pub fn quat_to_euler_deg(q: &[f64; 4]) -> [f64; 3] {
 }
 
 fn temp_sibling_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static IO_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     let mut name = path
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("output"));
-    name.push(".tmp");
+    let seq = IO_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     path.with_file_name(name)
 }
 

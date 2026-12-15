@@ -1,4 +1,5 @@
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
@@ -46,10 +47,16 @@ pub struct LivoxMappingApp {
     io_rx: Option<mpsc::Receiver<IoTaskResult>>,
     io_busy_label: Option<String>,
     last_ros_status: Instant,
+    shutdown_signal: Arc<AtomicBool>,
 }
 
 impl LivoxMappingApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, cfg: AppConfig, ros2: Ros2Bridge) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        cfg: AppConfig,
+        ros2: Ros2Bridge,
+        shutdown_signal: Arc<AtomicBool>,
+    ) -> Self {
         apply_zed_dark_theme(&cc.egui_ctx);
         let render_state = cc
             .wgpu_render_state
@@ -104,6 +111,7 @@ impl LivoxMappingApp {
             io_rx: None,
             io_busy_label: None,
             last_ros_status: Instant::now(),
+            shutdown_signal,
         }
     }
 
@@ -135,15 +143,14 @@ impl LivoxMappingApp {
 
         if let Some(path) = file {
             let fmt = MapFormat::from_path_ext(&path, self.cfg.env.export.format);
-            let z_clip =
-                if self.cfg.env.export.apply_z_clip_on_export && self.cfg.env.view.z_clip_enabled {
-                    Some((
-                        self.cfg.env.view.z_clip_min.min(self.cfg.env.view.z_clip_max),
-                        self.cfg.env.view.z_clip_max.max(self.cfg.env.view.z_clip_min),
-                    ))
-                } else {
-                    None
-                };
+            let z_clip = if self.cfg.env.export.apply_z_clip_on_export {
+                Some((
+                    self.cfg.env.view.z_clip_min.min(self.cfg.env.view.z_clip_max),
+                    self.cfg.env.view.z_clip_max.max(self.cfg.env.view.z_clip_min),
+                ))
+            } else {
+                None
+            };
             let save_traj = self.cfg.env.export.save_trajectory;
             let (tx, rx) = mpsc::channel();
             self.io_rx = Some(rx);
@@ -246,12 +253,16 @@ impl eframe::App for LivoxMappingApp {
         let stopping = self.engine.is_stopping();
         let paused = self.engine.is_paused();
 
-        // Keep live export & Z-clip settings synced with worker thread so edits mid-session take effect on Stop
-        self.engine.update_live_export(&self.cfg);
+        if self.shutdown_signal.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
 
         // Drain ROS 2 topic/service commands live even in GUI mode
-        while let Ok(cmd) = self.ros2.cmd_rx.try_recv() {
-            let (should_exit, ack) = self.engine.dispatch_control_command(&mut self.cfg, cmd);
+        while let Ok(req) = self.ros2.cmd_rx.try_recv() {
+            let (should_exit, ack) = self
+                .engine
+                .dispatch_control_command(&mut self.cfg, req.cmd.clone());
             let col = if ack.starts_with("err:") {
                 ACCENT_RED
             } else {
@@ -259,17 +270,19 @@ impl eframe::App for LivoxMappingApp {
             };
             self.available_profiles = self.cfg.list_available_profiles();
             self.set_toast(format!("ROS 2: {ack}"), col);
+            req.respond(ack);
             if should_exit {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         }
 
-        // Publish periodic ROS 2 status
+        // Sync live export settings & publish periodic ROS 2 status at configured status_hz
         let status_dt = Duration::from_secs_f64(
             (1.0 / self.cfg.env.ros2.rates.status_hz.clamp(0.2, 10.0)).max(0.1),
         );
         if self.last_ros_status.elapsed() >= status_dt {
             self.last_ros_status = Instant::now();
+            self.engine.update_live_export(&self.cfg);
             self.engine.publish_ros2_status(&self.cfg.env.profile);
         }
 
@@ -426,7 +439,6 @@ impl eframe::App for LivoxMappingApp {
                             .on_hover_text("Connect to Livox Mid-360 via SDK2 (or ROS 2 topics) and start FAST-LIO2 3D mapping")
                             .clicked()
                         {
-                            let _ = self.cfg.save_env();
                             self.engine.start_live_mapping(self.cfg.clone());
                         }
 
@@ -710,7 +722,6 @@ impl eframe::App for LivoxMappingApp {
                                     if selected != self.cfg.env.profile {
                                         match self.cfg.reload_profile(&selected) {
                                             Ok(_) => {
-                                                let _ = self.cfg.save_env();
                                                 self.set_toast(
                                                     format!("Loaded profile '{}'", self.cfg.env.profile),
                                                     ACCENT_CYAN,
@@ -772,7 +783,6 @@ impl eframe::App for LivoxMappingApp {
                                         Ok(p) => {
                                             self.available_profiles = self.cfg.list_available_profiles();
                                             self.new_profile_name.clear();
-                                            let _ = self.cfg.save_env();
                                             self.set_toast(
                                                 format!("Created profile {}", p.file_name().unwrap_or_default().to_string_lossy()),
                                                 ACCENT_GREEN,

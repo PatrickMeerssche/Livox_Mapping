@@ -103,11 +103,16 @@ export:
   # Automatically save the accumulated 3D map when stopping or receiving SIGINT/SIGTERM.
   auto_save_on_stop: true
 
-  # Also save the full 6-DoF SLAM trajectory (`*_pos_log.txt`: timestamp x y z qw qx qy qz).
+  # Also save the full 6-DoF SLAM trajectory (`*_pos_log.txt`: 19-column rel_time RPY XYZ vel bias log).
   save_trajectory: true
 
-  # If true, applies the `view.z_clip_*` Z-slice cut when exporting the point cloud.
+  # If true, applies `view.z_clip_min..z_clip_max` Z-slice bounds when exporting the point cloud.
   apply_z_clip_on_export: false
+
+  # Security guard for ROS 2 `~/cmd/save_map`:
+  #   false (recommended) = only allow saving inside `output_dir` or the OS temp dir (e.g. /tmp/*.ply)
+  #   true                = allow saving to any writable path with .ply/.pcd/.xyz extension
+  allow_arbitrary_save_paths: false
 
 # -----------------------------------------------------------------------------
 # 5. TERMINAL & FILE LOGGING
@@ -158,14 +163,14 @@ ros2:
     status_hz: 2.0                    # DiagnosticArray + status_text publish rate (Hz)
     publish_raw_cloud: false          # Also publish raw undistorted scan in `livox_frame` (extra bandwidth)
 
-  # Topic names (`~/` expands to `/<namespace>/<topic>` or `/<node_name>/<topic>`).
+  # Topic names (`~/` expands per ROS 2 rules: `/<node_name>/<topic>` or `/<namespace>/<node_name>/<topic>`).
   # Use a leading `/` to publish/subscribe on an absolute topic name.
   topics:
     # --- Published Data Topics ---
-    cloud_registered: "~/cloud_registered" # sensor_msgs/PointCloud2 (per-scan, in `map` frame)
-    cloud_raw: "~/cloud_raw"               # sensor_msgs/PointCloud2 (per-scan, in `livox_frame`)
+    cloud_registered: "~/cloud_registered" # sensor_msgs/PointCloud2 (undistorted per-scan, in `map` frame)
+    cloud_raw: "~/cloud_raw"               # sensor_msgs/PointCloud2 (raw pre-undistortion scan, in `livox_frame`)
     map_cloud: "~/map_cloud"               # sensor_msgs/PointCloud2 (accumulated dense map, `map` frame)
-    imu: "~/imu"                           # sensor_msgs/Imu (200 Hz SI m/s^2 & rad/s, `livox_frame`)
+    imu: "~/imu"                           # sensor_msgs/Imu (200 Hz SI m/s^2 & rad/s, `base_link` IMU frame)
     odometry: "~/odometry"                 # nav_msgs/Odometry (10 Hz 6-DoF pose + velocity)
     pose: "~/pose"                         # geometry_msgs/PoseStamped (10 Hz pose in `map` frame)
     path: "~/path"                         # nav_msgs/Path (full optimized SLAM trajectory)
@@ -220,4 +225,4 @@ sim:
   omega: 0.25              # Angular velocity around orbit (rad/s)
   height: 1.2              # Simulated sensor height above floor (meters)
   points_per_scan: 1800    # Synthetic LiDAR points generated per 10 Hz scan
-  realtime_pacing: true    # true = 10 Hz wall-clock pacing; false = run as fast as CPU allows
+  realtime_pacing: true    # true = smooth paced playback (~4x real-time); false = run as fast as CPU allows

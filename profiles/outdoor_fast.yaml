@@ -50,6 +50,7 @@ lio:
   extrinsic_t: [-0.011, -0.02329, 0.04412]
   extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
   max_iteration: 3               # 3 IEKF iterations for higher headroom on Jetson/RPi
+  max_speed_mps: 25.0            # Higher speed ceiling (25 m/s = 90 km/h) for outdoor UGVs/vehicles
 
 # -----------------------------------------------------------------------------
 # 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)

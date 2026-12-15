@@ -3,16 +3,16 @@
 # =============================================================================
 # Usage (source — do not execute):
 #   source /path/to/Livox_Mapping/scripts/shell/setup.bash
-#
-# What it does:
-#   1. Auto-sources ROS 2 (/opt/ros/{humble,jazzy,iron,galactic}/setup.bash) if needed
-#   2. Auto-sources the local colcon overlay (ros2/install/setup.bash) if built
-#   3. Enables ROS 2 CLI argcomplete tab-completion
-#   4. Enables tab-completion for `Livox_Mapping` and `./Livox_Mapping`
-#      (including dynamic `profiles/*.yaml` completion!)
 # =============================================================================
 
 _livox_bash_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+
+# Temporarily relax `set -u` (`nounset`) while sourcing ROS 2 setup scripts
+_livox_restore_nounset=0
+if [[ $- == *u* ]]; then
+  set +u
+  _livox_restore_nounset=1
+fi
 
 # 1. Source ROS 2 underlay if not already active
 if [[ -z "${AMENT_PREFIX_PATH:-}" ]]; then
@@ -31,6 +31,11 @@ if [[ -f "$_livox_bash_dir/ros2/install/setup.bash" ]]; then
   # shellcheck source=/dev/null
   source "$_livox_bash_dir/ros2/install/setup.bash"
 fi
+
+if [[ "$_livox_restore_nounset" -eq 1 ]]; then
+  set -u
+fi
+unset _livox_restore_nounset
 
 # 3. Ensure ros2 argcomplete is active in interactive Bash shells
 if [[ $- == *i* ]]; then
@@ -54,9 +59,34 @@ _livox_mapping_list_profiles() {
 }
 
 _livox_mapping_complete_bash() {
-  local cur prev
+  local cur prev prev2
   cur="${COMP_WORDS[COMP_CWORD]}"
-  prev="${COMP_WORDS[COMP_CWORD-1]}"
+  prev=""
+  prev2=""
+  (( COMP_CWORD >= 1 )) && prev="${COMP_WORDS[COMP_CWORD-1]}"
+  (( COMP_CWORD >= 2 )) && prev2="${COMP_WORDS[COMP_CWORD-2]}"
+
+  # Handle default Bash COMP_WORDBREAKS splitting on `=` (e.g. `profile=<TAB>`, `--mode=<TAB>`)
+  if [[ "$prev" == "=" ]]; then
+    case "$prev2" in
+      profile|--profile)
+        mapfile -t COMPREPLY < <(compgen -W "$(_livox_mapping_list_profiles)" -- "$cur")
+        return 0
+        ;;
+      --mode)
+        mapfile -t COMPREPLY < <(compgen -W "mapping preview sim" -- "$cur")
+        return 0
+        ;;
+      --input)
+        mapfile -t COMPREPLY < <(compgen -W "livox_sdk2 ros2_topics" -- "$cur")
+        return 0
+        ;;
+      --config)
+        mapfile -t COMPREPLY < <(compgen -f -- "$cur")
+        return 0
+        ;;
+    esac
+  fi
 
   case "$prev" in
     -p|--profile)
@@ -64,7 +94,7 @@ _livox_mapping_complete_bash() {
       return 0
       ;;
     -c|--config)
-      mapfile -t COMPREPLY < <(compgen -f -X '!*.y?(a)ml' -- "$cur")
+      mapfile -t COMPREPLY < <(compgen -f -- "$cur")
       return 0
       ;;
     --mode)
@@ -103,4 +133,4 @@ _livox_mapping_complete_bash() {
   mapfile -t COMPREPLY < <(compgen -W "$opts" -- "$cur")
 }
 
-complete -F _livox_mapping_complete_bash Livox_Mapping ./Livox_Mapping
+complete -o default -F _livox_mapping_complete_bash Livox_Mapping ./Livox_Mapping

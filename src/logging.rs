@@ -45,9 +45,6 @@ impl<'a> MakeWriter<'a> for SharedFileWriter {
 
 /// Prune old `livox_mapping_*.log` files beyond `max_files` (keeping newest).
 fn prune_old_logs(log_dir: &Path, max_files: usize) {
-    if max_files == 0 {
-        return;
-    }
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
@@ -75,16 +72,16 @@ fn prune_old_logs(log_dir: &Path, max_files: usize) {
     }
 }
 
+const NOISY_CRATE_SILENCERS: &str =
+    "wgpu_core=warn,wgpu_hal=warn,naga=warn,winit=warn,eframe=warn,egui_wgpu=warn,calloop=warn,zbus=warn";
+
 fn build_filter(level: &str) -> EnvFilter {
     let lvl = level.trim().to_ascii_lowercase();
     let lvl = match lvl.as_str() {
         "trace" | "debug" | "info" | "warn" | "error" => lvl.as_str(),
         _ => "info",
     };
-    // Silence noisy third-party GPU/windowing internals while keeping our app + fast_lio verbose
-    let directive = format!(
-        "{lvl},wgpu_core=warn,wgpu_hal=warn,naga=warn,winit=warn,eframe=warn,egui_wgpu=warn,calloop=warn,zbus=warn"
-    );
+    let directive = format!("{lvl},{NOISY_CRATE_SILENCERS}");
     EnvFilter::try_new(&directive).unwrap_or_else(|_| EnvFilter::new("info"))
 }
 
@@ -94,22 +91,36 @@ pub fn init_logging(log_dir: &Path, cfg: &LoggingConfig) -> Result<PathBuf, Stri
     std::fs::create_dir_all(log_dir)
         .map_err(|e| format!("Failed to create log directory {}: {e}", log_dir.display()))?;
 
-    prune_old_logs(log_dir, cfg.max_log_files.saturating_sub(1));
-
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
-    let log_path = log_dir.join(format!("livox_mapping_{ts}.log"));
+    let mut log_path = log_dir.join(format!("livox_mapping_{ts}.log"));
+    if log_path.exists() {
+        log_path = log_dir.join(format!("livox_mapping_{ts}_p{}.log", std::process::id()));
+    }
     let file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(&log_path)
         .map_err(|e| format!("Failed to open log file {}: {e}", log_path.display()))?;
 
+    if cfg.max_log_files > 0 {
+        prune_old_logs(log_dir, cfg.max_log_files);
+    }
+
     let file_writer = SharedFileWriter {
         file: Arc::new(Mutex::new(file)),
     };
 
-    let term_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| build_filter(&cfg.terminal_level));
+    let term_filter = match std::env::var("RUST_LOG") {
+        Ok(env_spec) if !env_spec.trim().is_empty() => {
+            let spec = if env_spec.contains("wgpu") {
+                env_spec
+            } else {
+                format!("{env_spec},{NOISY_CRATE_SILENCERS}")
+            };
+            EnvFilter::try_new(&spec).unwrap_or_else(|_| build_filter(&cfg.terminal_level))
+        }
+        _ => build_filter(&cfg.terminal_level),
+    };
     let file_filter = build_filter(&cfg.file_level);
 
     let term_layer = tracing_subscriber::fmt::layer()

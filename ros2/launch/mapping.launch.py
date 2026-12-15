@@ -10,29 +10,38 @@ from launch_ros.actions import Node
 
 
 def _default_paths():
-    """Resolve config.yaml and rviz config whether launched from source tree or colcon install."""
+    """Resolve config.yaml, rviz config, and whether the ament package is installed."""
     here = os.path.dirname(os.path.abspath(__file__))
     repo_root = os.path.abspath(os.path.join(here, "..", ".."))
     src_cfg = os.path.join(repo_root, "config.yaml")
     src_rviz = os.path.abspath(os.path.join(here, "..", "rviz", "livox_mapping.rviz"))
-    src_bin = os.path.join(repo_root, "Livox_Mapping")
 
-    if os.path.exists(src_cfg):
-        return src_cfg, src_rviz, src_bin if os.path.exists(src_bin) else None
-
+    # Prefer installed package when available so ROS 2 launch Node remappings work natively,
+    # while still pointing default config to the live repo config.yaml if launched from source!
+    pkg_installed = False
+    share_dir = None
     try:
         share_dir = get_package_share_directory("livox_mapping")
+        pkg_installed = True
+    except PackageNotFoundError:
+        pass
+
+    if os.path.exists(src_cfg):
+        return src_cfg, src_rviz, repo_root, pkg_installed
+
+    if share_dir is not None:
         return (
             os.path.join(share_dir, "config.yaml"),
             os.path.join(share_dir, "rviz", "livox_mapping.rviz"),
             None,
+            True,
         )
-    except PackageNotFoundError:
-        return src_cfg, src_rviz, None
+
+    return src_cfg, src_rviz, repo_root, False
 
 
 def _build_mapper_action(context, *_args, **_kwargs):
-    _, _, src_bin = _default_paths()
+    _, _, repo_root, pkg_installed = _default_paths()
 
     cfg = LaunchConfiguration("config").perform(context).strip()
     profile = LaunchConfiguration("profile").perform(context).strip()
@@ -43,7 +52,11 @@ def _build_mapper_action(context, *_args, **_kwargs):
     cli_args = []
     if cfg:
         cli_args.extend(["--config", cfg])
-    cli_args.append("--headless" if headless in ("true", "1", "yes", "") else "--gui")
+    # Only override config.yaml's `runtime.headless` when explicitly passed on launch CLI
+    if headless in ("true", "1", "yes"):
+        cli_args.append("--headless")
+    elif headless in ("false", "0", "no"):
+        cli_args.append("--gui")
     if profile:
         cli_args.extend(["--profile", profile])
     if mode:
@@ -51,29 +64,45 @@ def _build_mapper_action(context, *_args, **_kwargs):
     if inp:
         cli_args.extend(["--input", inp])
 
-    if src_bin is not None:
+    if pkg_installed:
         return [
-            ExecuteProcess(
-                cmd=[src_bin, *cli_args],
+            Node(
+                package="livox_mapping",
+                executable="Livox_Mapping",
+                name="livox_mapping",
                 output="screen",
                 emulate_tty=True,
+                arguments=cli_args,
             )
         ]
 
+    # Fallback for running `ros2 launch ros2/launch/mapping.launch.py` without colcon install
+    src_bin = None
+    if repo_root is not None:
+        for cand in (
+            os.path.join(repo_root, "Livox_Mapping"),
+            os.path.join(repo_root, "target", "release", "Livox_Mapping"),
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                src_bin = cand
+                break
+
+    if src_bin is None:
+        raise RuntimeError(
+            "Livox_Mapping executable not found. Build it first with `./Build.sh --colcon && ./Install.sh`."
+        )
+
     return [
-        Node(
-            package="livox_mapping",
-            executable="Livox_Mapping",
-            name="livox_mapping",
+        ExecuteProcess(
+            cmd=[src_bin, *cli_args],
             output="screen",
             emulate_tty=True,
-            arguments=cli_args,
         )
     ]
 
 
 def generate_launch_description():
-    default_cfg, default_rviz, _ = _default_paths()
+    default_cfg, default_rviz, _, _ = _default_paths()
 
     config_arg = DeclareLaunchArgument(
         "config",
@@ -87,8 +116,8 @@ def generate_launch_description():
     )
     headless_arg = DeclareLaunchArgument(
         "headless",
-        default_value="true",
-        description="Run without GUI (true = headless ROS 2 node, false = open Vulkan 3D GUI)",
+        default_value="",
+        description="Optional override: true = headless ROS 2 node, false = Vulkan 3D GUI (empty = use config.yaml)",
     )
     mode_arg = DeclareLaunchArgument(
         "mode",

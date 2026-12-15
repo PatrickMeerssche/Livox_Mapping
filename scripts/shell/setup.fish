@@ -47,7 +47,9 @@ if not set -q AMENT_PREFIX_PATH; or test -z "$AMENT_PREFIX_PATH"
                 _livox_prepend_colon_path PYTHONPATH $_pydir
             end
             _livox_prepend_colon_path LD_LIBRARY_PATH $_ros_prefix/lib
-            _livox_prepend_colon_path LD_LIBRARY_PATH $_ros_prefix/lib/x86_64-linux-gnu
+            for _archlib in $_ros_prefix/lib/*-linux-gnu
+                _livox_prepend_colon_path LD_LIBRARY_PATH $_archlib
+            end
             _livox_prepend_colon_path LD_LIBRARY_PATH $_ros_prefix/opt/rviz_ogre_vendor/lib
             fish_add_path --prepend $_ros_prefix/bin
             break
@@ -123,14 +125,16 @@ if command -q ros2
 
         complete -c ros2 -f
         complete -c ros2 -n "not __fish_seen_subcommand_from action bag component daemon doctor interface launch lifecycle node param pkg run service topic" -a "action bag component daemon doctor interface launch lifecycle node param pkg run service topic"
+        complete -c ros2 -n "__fish_seen_subcommand_from bag; and test (count (commandline -opc)) -eq 2" -a "info play record"
+        complete -c ros2 -n "__fish_seen_subcommand_from bag; and test (count (commandline -opc)) -ge 3" -F
         complete -c ros2 -n "__fish_seen_subcommand_from launch; and test (count (commandline -opc)) -eq 2" -a "(__livox_ros2_pkgs)"
         complete -c ros2 -n "__fish_seen_subcommand_from launch; and test (count (commandline -opc)) -eq 2; and string match -qr '[/.]' -- (commandline -ct)" -F
         complete -c ros2 -n "__fish_seen_subcommand_from launch; and test (count (commandline -opc)) -eq 3" -a "(__livox_ros2_launch_files (commandline -opc)[3])"
         complete -c ros2 -n "__fish_seen_subcommand_from run; and test (count (commandline -opc)) -eq 2" -a "(__livox_ros2_pkgs)"
         complete -c ros2 -n "__fish_seen_subcommand_from topic; and test (count (commandline -opc)) -eq 2" -a "bw delay echo find hz info list pub type"
-        complete -c ros2 -n "__fish_seen_subcommand_from topic; and test (count (commandline -opc)) -ge 3" -a "(__livox_ros2_topics)"
+        complete -c ros2 -n "__fish_seen_subcommand_from topic; and test (count (commandline -opc)) -eq 3" -a "(__livox_ros2_topics)"
         complete -c ros2 -n "__fish_seen_subcommand_from service; and test (count (commandline -opc)) -eq 2" -a "call find list type"
-        complete -c ros2 -n "__fish_seen_subcommand_from service; and test (count (commandline -opc)) -ge 3" -a "(__livox_ros2_services)"
+        complete -c ros2 -n "__fish_seen_subcommand_from service; and test (count (commandline -opc)) -eq 3" -a "(__livox_ros2_services)"
         complete -c ros2 -n "__fish_seen_subcommand_from node; and test (count (commandline -opc)) -eq 2" -a "info list"
         complete -c ros2 -n "__fish_seen_subcommand_from pkg; and test (count (commandline -opc)) -eq 2" -a "create executables list prefix xml"
     end

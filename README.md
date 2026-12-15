@@ -183,9 +183,9 @@ All lifecycle actions are also available as `std_srvs/srv/Trigger` services unde
 |---|---|---|
 | `/livox_mapping/map_cloud` | `sensor_msgs/PointCloud2` | Accumulated dense global 3D map (`map` frame) |
 | `/livox_mapping/cloud_registered` | `sensor_msgs/PointCloud2` | Per-scan registered cloud (`map` frame, 10 Hz) |
-| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | Raw undistorted scan (`livox_frame`, optional) |
-| `/livox_mapping/imu` | `sensor_msgs/Imu` | Mid-360 IMU in SI m/s² & rad/s (200 Hz) |
-| `/livox_mapping/odometry` | `nav_msgs/Odometry` | 6-DoF pose & linear velocity (`map → base_link`) |
+| `/livox_mapping/cloud_raw` | `sensor_msgs/PointCloud2` | Raw pre-undistortion scan (`livox_frame`, optional) |
+| `/livox_mapping/imu` | `sensor_msgs/Imu` | Mid-360 IMU in SI m/s² & rad/s (`base_link`, 200 Hz) |
+| `/livox_mapping/odometry` | `nav_msgs/Odometry` | 6-DoF pose (`map`) & body-frame velocity (`base_link`) |
 | `/livox_mapping/pose` | `geometry_msgs/PoseStamped` | Current sensor pose (`map` frame) |
 | `/livox_mapping/path` | `nav_msgs/Path` | Full optimized SLAM trajectory |
 | `/livox_mapping/loop_closures` | `visualization_msgs/MarkerArray` | Loop-closure links & nodes for RViz2 |

@@ -50,6 +50,7 @@ lio:
   extrinsic_t: [-0.011, -0.02329, 0.04412]                      # Mid-360 factory translation (m)
   extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]    # Mid-360 factory rotation (3x3 row-major)
   max_iteration: 4               # Max IEKF Gauss-Newton iterations per scan
+  max_speed_mps: 8.0             # Divergence guard speed ceiling (m/s)
 
 # -----------------------------------------------------------------------------
 # 3. KEYFRAME SLAM BACKEND (LOOP CLOSURE, PGO & AUTO-RELOCALIZATION)

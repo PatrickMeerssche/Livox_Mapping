@@ -313,23 +313,38 @@ impl NetworkConfig {
             return (configured.to_string(), None);
         }
 
-        // Priority: wired 192.168.1.x -> any 192.168.1.x -> wired non-tailscale -> any non-tailscale
+        // Priority: wired 192.168.1.x -> any 192.168.1.x -> wired non-VPN/virtual -> any non-VPN/virtual
         let is_wired = |iface: &str| iface.starts_with("en") || iface.starts_with("eth");
-        let is_vpn = |iface: &str, ip: &str| {
+        let is_cgnat = |ip: &str| {
+            let mut it = ip.split('.').filter_map(|s| s.parse::<u8>().ok());
+            matches!((it.next(), it.next()), (Some(100), Some(b)) if (64..=127).contains(&b))
+        };
+        let is_vpn_or_virtual = |iface: &str, ip: &str| {
             iface.starts_with("tailscale")
                 || iface.starts_with("wg")
                 || iface.starts_with("tun")
+                || iface.starts_with("tap")
                 || iface.starts_with("docker")
                 || iface.starts_with("br-")
-                || ip.starts_with("100.")
+                || iface.starts_with("virbr")
+                || iface.starts_with("veth")
+                || iface.starts_with("podman")
+                || iface.starts_with("cni")
+                || iface.starts_with("zt")
+                || ip.starts_with("169.254.")
+                || is_cgnat(ip)
         };
 
         let pick = locals
             .iter()
             .find(|(ifn, ip)| is_wired(ifn) && ip.starts_with("192.168.1."))
             .or_else(|| locals.iter().find(|(_, ip)| ip.starts_with("192.168.1.")))
-            .or_else(|| locals.iter().find(|(ifn, ip)| is_wired(ifn) && !is_vpn(ifn, ip)))
-            .or_else(|| locals.iter().find(|(ifn, ip)| !is_vpn(ifn, ip)))
+            .or_else(|| {
+                locals
+                    .iter()
+                    .find(|(ifn, ip)| is_wired(ifn) && !is_vpn_or_virtual(ifn, ip))
+            })
+            .or_else(|| locals.iter().find(|(ifn, ip)| !is_vpn_or_virtual(ifn, ip)))
             .or_else(|| locals.first());
 
         if let Some((iface, ip)) = pick {
@@ -386,12 +401,20 @@ impl NetworkConfig {
         serde_json::to_string_pretty(&obj).unwrap_or_default()
     }
 
-    /// Write an ephemeral runtime SDK2 JSON file in temp dir so users only manage YAML.
+    /// Write an ephemeral runtime SDK2 JSON file in private runtime/temp dir so users only manage YAML.
     pub fn write_runtime_sdk2_json(&self) -> Result<(PathBuf, String, Option<String>), String> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SDK2_JSON_SEQ: AtomicU64 = AtomicU64::new(0);
         let (effective_ip, note) = self.resolve_effective_host_ip();
-        let path = std::env::temp_dir().join(format!(
-            "livox_mapping_sdk2_{}.json",
-            std::process::id()
+        let base_dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(std::env::temp_dir);
+        let seq = SDK2_JSON_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = base_dir.join(format!(
+            "livox_mapping_sdk2_{}_{}.json",
+            std::process::id(),
+            seq
         ));
         std::fs::write(&path, self.to_sdk2_json_with_ip(&effective_ip))
             .map_err(|e| format!("Failed to write runtime SDK2 JSON {}: {e}", path.display()))?;
@@ -407,8 +430,7 @@ pub struct ExportConfig {
     pub auto_save_on_stop: bool,
     pub save_trajectory: bool,
     pub apply_z_clip_on_export: bool,
-    pub z_clip_min: f32,
-    pub z_clip_max: f32,
+    pub allow_arbitrary_save_paths: bool,
 }
 
 impl Default for ExportConfig {
@@ -419,8 +441,7 @@ impl Default for ExportConfig {
             auto_save_on_stop: true,
             save_trajectory: true,
             apply_z_clip_on_export: false,
-            z_clip_min: -2.0,
-            z_clip_max: 2.5,
+            allow_arbitrary_save_paths: false,
         }
     }
 }
@@ -562,31 +583,34 @@ impl Default for Ros2Config {
 }
 
 impl Ros2Config {
-    /// Expand `~/foo` topic shorthands using configured `namespace` (or `node_name`).
+    /// Expand ROS 2 `~/foo` private topic shorthands per ROS 2 naming rules:
+    /// - `namespace == ""` (or `"/"`) -> `/<node_name>/foo`
+    /// - `namespace == "/robot1"`     -> `/robot1/<node_name>/foo`
     pub fn resolve_topic(&self, raw: &str) -> String {
         let trimmed = raw.trim();
-        if let Some(rest) = trimmed.strip_prefix("~/") {
-            let base = if !self.namespace.trim().is_empty() && self.namespace.trim() != "/" {
-                self.namespace.trim().trim_end_matches('/')
+        let ns = self.namespace.trim().trim_matches('/');
+        let node = self.node_name.trim().trim_matches('/');
+        if trimmed == "~" {
+            return if ns.is_empty() {
+                format!("/{node}")
             } else {
-                self.node_name.trim().trim_matches('/')
+                format!("/{ns}/{node}")
             };
-            if base.starts_with('/') {
-                format!("{base}/{rest}")
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            let rest = rest.trim_start_matches('/');
+            return if ns.is_empty() {
+                format!("/{node}/{rest}")
             } else {
-                format!("/{base}/{rest}")
-            }
-        } else if trimmed.starts_with('/') {
+                format!("/{ns}/{node}/{rest}")
+            };
+        }
+        if trimmed.starts_with('/') {
             trimmed.to_string()
+        } else if ns.is_empty() {
+            format!("/{trimmed}")
         } else {
-            let ns = self.namespace.trim().trim_end_matches('/');
-            if ns.is_empty() {
-                format!("/{trimmed}")
-            } else if ns.starts_with('/') {
-                format!("{ns}/{trimmed}")
-            } else {
-                format!("/{ns}/{trimmed}")
-            }
+            format!("/{ns}/{trimmed}")
         }
     }
 }
@@ -675,7 +699,7 @@ pub struct EnvConfig {
 impl Default for EnvConfig {
     fn default() -> Self {
         Self {
-            profile: "indoor_high_detail.yaml".to_string(),
+            profile: "balanced_mid360.yaml".to_string(),
             profiles_dir: "./profiles".to_string(),
             runtime: RuntimeConfig::default(),
             network: NetworkConfig::default(),
@@ -744,6 +768,7 @@ pub struct FastLioParams {
     pub extrinsic_t: [f64; 3],
     pub extrinsic_r: [f64; 9],
     pub max_iteration: usize,
+    pub max_speed_mps: f64,
 }
 
 impl Default for FastLioParams {
@@ -774,6 +799,7 @@ impl Default for FastLioParams {
             extrinsic_t: [-0.011, -0.02329, 0.04412],
             extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
             max_iteration: 4,
+            max_speed_mps: 8.0,
         }
     }
 }
@@ -951,16 +977,120 @@ impl AppConfig {
         base.join(p)
     }
 
+    /// Resolve a relative writable runtime directory (`maps/`, `logs/`).
+    /// When `config.yaml` lives inside a ROS 2 colcon `install/.../share/` prefix or a read-only
+    /// system directory (`/opt/ros/...`, `/usr/...`), resolve relative paths against the user's
+    /// working directory (or `$HOME/.local/share/livox_mapping`) so colcon cleans never delete
+    /// user maps/logs and read-only installs never fail with `EACCES`.
+    fn resolve_writable_dir(&self, raw: &str) -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() {
+            return p;
+        }
+        let cfg_parent = self
+            .config_path
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .unwrap_or_else(app_root_dir);
+        let s = cfg_parent.to_string_lossy();
+        let in_install_share = s.contains("/install/")
+            || s.contains("/share/livox_mapping")
+            || s.starts_with("/opt/")
+            || s.starts_with("/usr/");
+        if !in_install_share {
+            return cfg_parent.join(p);
+        }
+        if let Ok(cwd) = std::env::current_dir() {
+            let cs = cwd.to_string_lossy();
+            if !cs.starts_with("/opt/") && !cs.starts_with("/usr/") && cs != "/" {
+                return cwd.join(p);
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".local/share/livox_mapping")
+                .join(p);
+        }
+        std::env::temp_dir().join("livox_mapping").join(p)
+    }
+
     pub fn profiles_dir_path(&self) -> PathBuf {
         self.resolve_path(&self.env.profiles_dir)
     }
 
     pub fn output_dir_path(&self) -> PathBuf {
-        self.resolve_path(&self.env.export.output_dir)
+        self.resolve_writable_dir(&self.env.export.output_dir)
     }
 
     pub fn log_dir_path(&self) -> PathBuf {
-        self.resolve_path(&self.env.logging.log_dir)
+        self.resolve_writable_dir(&self.env.logging.log_dir)
+    }
+
+    /// Validate a profile filename strictly as a single basename (no `/` or `..`).
+    fn validate_profile_basename(name: &str) -> Result<String, String> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err("Profile name cannot be empty".to_string());
+        }
+        if trimmed.contains('/') || trimmed.contains('\\') || trimmed.contains("..") {
+            return Err(format!(
+                "Invalid profile name '{trimmed}': must be a filename inside profiles/ (no '/' or '..')"
+            ));
+        }
+        Ok(trimmed.to_string())
+    }
+
+    /// Reload a profile strictly from inside `profiles_dir` (safe for untrusted ROS 2 topic input).
+    pub fn reload_profile_safe(&mut self, profile_name: &str) -> Result<PathBuf, String> {
+        let clean = Self::validate_profile_basename(profile_name)?;
+        self.reload_profile(&clean)
+    }
+
+    /// Resolve and validate a target path for ROS 2 `~/cmd/save_map`.
+    /// Rejects `..` traversal, requires a supported point-cloud extension (`.ply`/`.pcd`/`.xyz`),
+    /// and restricts writes to `output_dir` or the OS temp dir unless `allow_arbitrary_save_paths` is true.
+    pub fn resolve_safe_save_target(&self, raw: &str) -> Result<PathBuf, String> {
+        use std::path::Component;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("Empty save target".to_string());
+        }
+        let req = PathBuf::from(trimmed);
+        for comp in req.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(format!("Rejected path traversal ('..') in save path '{trimmed}'"));
+            }
+        }
+        let ext = req
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if !matches!(ext.as_str(), "ply" | "pcd" | "xyz") {
+            return Err(format!(
+                "Unsupported map extension for '{trimmed}' (must end in .ply, .pcd, or .xyz)"
+            ));
+        }
+        let out_dir = self.output_dir_path();
+        let resolved = if req.is_absolute() {
+            req
+        } else {
+            out_dir.join(req)
+        };
+        if !self.env.export.allow_arbitrary_save_paths {
+            let tmp_dir = std::env::temp_dir();
+            let in_out = resolved.starts_with(&out_dir);
+            let in_tmp = resolved.starts_with(&tmp_dir);
+            if !in_out && !in_tmp {
+                return Err(format!(
+                    "Save path '{}' is outside output_dir ({}) and temp dir (set export.allow_arbitrary_save_paths: true to allow)",
+                    resolved.display(),
+                    out_dir.display()
+                ));
+            }
+        }
+        Ok(resolved)
     }
 
     /// Load `config.yaml` (creating default if missing) and the selected profile from `profiles/`.
@@ -1078,6 +1208,7 @@ impl AppConfig {
         names
     }
 
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     pub fn save_env(&self) -> Result<(), String> {
         let yaml =
             serde_yaml::to_string(&self.env).map_err(|e| format!("Serialize config.yaml: {e}"))?;
@@ -1088,7 +1219,7 @@ impl AppConfig {
     pub fn save_profile(&mut self, custom_filename: Option<&str>) -> Result<PathBuf, String> {
         let path = match custom_filename {
             Some(name) if !name.trim().is_empty() => {
-                let mut fname = name.trim().to_string();
+                let mut fname = Self::validate_profile_basename(name)?;
                 if !fname.ends_with(".yaml") && !fname.ends_with(".yml") {
                     fname.push_str(".yaml");
                 }
@@ -1113,13 +1244,16 @@ impl AppConfig {
     }
 
     /// Apply a flat `key: value` or nested YAML patch (used by ROS 2 `~/cmd/param`).
-    /// Supported prefixes: `lio.*`, `slam.*`, `dynamic_filter.*`, `sensor.*`, `export.*`, `network.*`.
+    /// Deep-merges nested mappings (never wiping sibling fields) and rejects unknown/typoed keys.
     pub fn apply_yaml_patch(&mut self, patch_yaml: &str) -> Result<String, String> {
         let val: serde_yaml::Value = serde_yaml::from_str(patch_yaml)
             .map_err(|e| format!("Invalid YAML patch: {e}"))?;
         let Some(map) = val.as_mapping() else {
             return Err("YAML patch must be a key: value mapping".to_string());
         };
+        if map.is_empty() {
+            return Err("YAML patch is empty".to_string());
+        }
 
         let mut env_val =
             serde_yaml::to_value(&self.env).map_err(|e| format!("Internal env encode: {e}"))?;
@@ -1129,9 +1263,9 @@ impl AppConfig {
         let mut applied = Vec::new();
         for (k, v) in map {
             let Some(ks) = k.as_str() else {
-                continue;
+                return Err("YAML patch keys must be strings".to_string());
             };
-            let parts: Vec<&str> = ks.split('.').collect();
+            let parts: Vec<&str> = ks.split('.').filter(|s| !s.is_empty()).collect();
             if parts.is_empty() {
                 continue;
             }
@@ -1145,8 +1279,10 @@ impl AppConfig {
                     return Err(format!("Unknown config section '{other}' in key '{ks}'"));
                 }
             };
-            set_nested_yaml(target, &parts, v.clone())?;
-            applied.push(ks.to_string());
+            merge_existing_yaml_path(target, &parts, v.clone(), &mut applied, "")?;
+        }
+        if applied.is_empty() {
+            return Err("YAML patch contained no valid parameter keys".to_string());
         }
 
         let new_env: EnvConfig = serde_yaml::from_value(env_val)
@@ -1159,32 +1295,55 @@ impl AppConfig {
     }
 }
 
-fn set_nested_yaml(
+/// Deep-merge `new_val` into an EXISTING YAML key path, rejecting unknown/typoed keys.
+fn merge_existing_yaml_path(
     root: &mut serde_yaml::Value,
     path: &[&str],
     new_val: serde_yaml::Value,
+    applied: &mut Vec<String>,
+    prefix: &str,
 ) -> Result<(), String> {
     if path.is_empty() {
         return Ok(());
     }
+    let key_str = path[0];
+    let full_key = if prefix.is_empty() {
+        key_str.to_string()
+    } else {
+        format!("{prefix}.{key_str}")
+    };
+    let key = serde_yaml::Value::String(key_str.to_string());
+    let Some(m) = root.as_mapping_mut() else {
+        return Err(format!("Cannot index '{full_key}' on non-mapping"));
+    };
+    let Some(existing) = m.get_mut(&key) else {
+        return Err(format!("Unknown parameter '{full_key}'"));
+    };
+
     if path.len() == 1 {
-        if let Some(m) = root.as_mapping_mut() {
-            m.insert(serde_yaml::Value::String(path[0].to_string()), new_val);
+        if let (Some(_), Some(new_map)) = (existing.as_mapping(), new_val.as_mapping()) {
+            if new_map.is_empty() {
+                return Err(format!("Empty mapping for '{full_key}'"));
+            }
+            for (nk, nv) in new_map {
+                let Some(nks) = nk.as_str() else {
+                    return Err(format!("Non-string subkey under '{full_key}'"));
+                };
+                merge_existing_yaml_path(existing, &[nks], nv.clone(), applied, &full_key)?;
+            }
             return Ok(());
         }
-        return Err(format!("Cannot set '{}' on non-mapping", path[0]));
+        *existing = new_val;
+        applied.push(full_key);
+        return Ok(());
     }
-    let key = serde_yaml::Value::String(path[0].to_string());
-    let Some(m) = root.as_mapping_mut() else {
-        return Err(format!("Expected mapping before '{}'", path[0]));
-    };
-    let child = m
-        .entry(key)
-        .or_insert_with(|| serde_yaml::Value::Mapping(serde_yaml::Mapping::new()));
-    set_nested_yaml(child, &path[1..], new_val)
+
+    merge_existing_yaml_path(existing, &path[1..], new_val, applied, &full_key)
 }
 
 fn write_atomic_text(path: &Path, content: &str) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
@@ -1195,7 +1354,8 @@ fn write_atomic_text(path: &Path, content: &str) -> Result<(), String> {
         .file_name()
         .map(|s| s.to_os_string())
         .unwrap_or_else(|| std::ffi::OsString::from("config.yaml"));
-    tmp_name.push(".tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push(format!(".{}.{}.tmp", std::process::id(), seq));
     let tmp = path.with_file_name(tmp_name);
     std::fs::write(&tmp, content).map_err(|e| format!("Write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| {
@@ -1204,26 +1364,34 @@ fn write_atomic_text(path: &Path, content: &str) -> Result<(), String> {
     })
 }
 
-/// Detect local IPv4 addresses on Linux (`ip -4 -o addr show`) for convenient Host IP selection.
+/// Detect active (UP) local IPv4 addresses on Linux (`ip -4 -o addr show up`) for Host IP selection.
 #[allow(dead_code)]
 pub fn detect_local_ipv4s() -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if let Ok(output) = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show"])
-        .output()
-    {
-        if output.status.success() {
-            let s = String::from_utf8_lossy(&output.stdout);
-            for line in s.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() >= 4 {
-                    let iface = parts[1];
-                    if iface == "lo" {
-                        continue;
-                    }
-                    if let Some(ip) = parts[3].split('/').next() {
-                        out.push((iface.to_string(), ip.to_string()));
-                    }
+    let ip_bins = ["ip", "/usr/sbin/ip", "/sbin/ip"];
+    let mut cmd_out = None;
+    for bin in ip_bins {
+        if let Ok(output) = std::process::Command::new(bin)
+            .args(["-4", "-o", "addr", "show", "up"])
+            .output()
+        {
+            if output.status.success() {
+                cmd_out = Some(output);
+                break;
+            }
+        }
+    }
+    if let Some(output) = cmd_out {
+        let s = String::from_utf8_lossy(&output.stdout);
+        for line in s.lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 {
+                let iface = parts[1];
+                if iface == "lo" {
+                    continue;
+                }
+                if let Some(ip) = parts[3].split('/').next() {
+                    out.push((iface.to_string(), ip.to_string()));
                 }
             }
         }
@@ -1256,17 +1424,43 @@ mod tests {
         cfg.reload_profile("indoor_high_detail.yaml").expect("load indoor_high_detail.yaml");
         assert!((cfg.profile.lio.dense_map_voxel - 0.04).abs() < 1e-6);
 
-        // Verify ROS 2 topic resolution
+        // Verify ROS 2 topic resolution (with and without namespace)
         assert_eq!(
             cfg.env.ros2.resolve_topic("~/cloud_registered"),
             "/livox_mapping/cloud_registered"
         );
         assert_eq!(cfg.env.ros2.resolve_topic("/livox/lidar"), "/livox/lidar");
+        let mut ns_ros = cfg.env.ros2.clone();
+        ns_ros.namespace = "/robot1".to_string();
+        assert_eq!(
+            ns_ros.resolve_topic("~/map_cloud"),
+            "/robot1/livox_mapping/map_cloud"
+        );
 
-        // Verify live YAML patching (for ROS 2 ~/cmd/param)
+        // Verify live YAML patching (flat + nested deep-merge preserves sibling keys + rejects typos)
+        let orig_blind = cfg.profile.lio.blind;
         cfg.apply_yaml_patch("dynamic_filter.enabled: false\nexport.auto_save_on_stop: false")
-            .expect("apply patch");
+            .expect("apply flat patch");
         assert!(!cfg.profile.dynamic_filter.enabled);
         assert!(!cfg.env.export.auto_save_on_stop);
+
+        cfg.apply_yaml_patch("lio:\n  dense_map_voxel: 0.05")
+            .expect("apply nested deep merge");
+        assert!((cfg.profile.lio.dense_map_voxel - 0.05).abs() < 1e-6);
+        assert!(
+            (cfg.profile.lio.blind - orig_blind).abs() < 1e-6,
+            "nested patch must preserve sibling lio fields"
+        );
+        assert!(
+            cfg.apply_yaml_patch("lio.dense_map_voxle: 0.05").is_err(),
+            "typoed key must be rejected"
+        );
+        assert!(cfg.apply_yaml_patch("{}").is_err(), "empty patch must fail");
+
+        // Verify path traversal guards for untrusted ROS 2 topic inputs
+        assert!(cfg.reload_profile_safe("../config.yaml").is_err());
+        assert!(cfg.resolve_safe_save_target("../evil.ply").is_err());
+        assert!(cfg.resolve_safe_save_target("/etc/passwd").is_err());
+        assert!(cfg.resolve_safe_save_target("/tmp/test_map.ply").is_ok());
     }
 }

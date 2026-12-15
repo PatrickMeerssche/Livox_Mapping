@@ -16,7 +16,9 @@ use crate::config::{
 };
 use crate::dynamic_filter::DynamicVoxelMap;
 use crate::io::{export_map, export_trajectory, PointGpu, PoseSample};
-use crate::ros2_bridge::{ControlCommand, Ros2Handle, Ros2OutMsg, Ros2SensorPacket};
+use crate::ros2_bridge::{
+    wall_ros_time_sec, ControlCommand, Ros2Handle, Ros2OutMsg, Ros2SensorPacket,
+};
 use crate::slam_backend::{
     iso_from_pos_quat, pos_quat_from_iso, SlamBackend, SlamBackendConfig,
 };
@@ -28,7 +30,6 @@ const CLOCK_BASE_OFFSET_NS: i128 = 10_000_000_000;
 pub struct LiveExportSettings {
     pub output_dir: PathBuf,
     pub export: ExportConfig,
-    pub z_clip_enabled: bool,
     pub z_clip_min: f32,
     pub z_clip_max: f32,
 }
@@ -40,17 +41,8 @@ impl LiveExportSettings {
         Self {
             output_dir: cfg.output_dir_path(),
             export: cfg.env.export.clone(),
-            z_clip_enabled: cfg.env.view.z_clip_enabled || cfg.env.export.apply_z_clip_on_export,
-            z_clip_min: if cfg.env.view.z_clip_enabled {
-                zmin
-            } else {
-                cfg.env.export.z_clip_min.min(cfg.env.export.z_clip_max)
-            },
-            z_clip_max: if cfg.env.view.z_clip_enabled {
-                zmax
-            } else {
-                cfg.env.export.z_clip_max.max(cfg.env.export.z_clip_min)
-            },
+            z_clip_min: zmin,
+            z_clip_max: zmax,
         }
     }
 
@@ -59,7 +51,6 @@ impl LiveExportSettings {
         Self {
             output_dir,
             export: export.clone(),
-            z_clip_enabled: view.z_clip_enabled,
             z_clip_min: view.z_clip_min.min(view.z_clip_max),
             z_clip_max: view.z_clip_max.max(view.z_clip_min),
         }
@@ -194,7 +185,11 @@ impl SharedMapData {
         let text = msg.into();
         if text.starts_with("ERROR") {
             tracing::error!("{text}");
-        } else if text.starts_with("WARN") || text.contains("lost") || text.contains("stalled") {
+        } else if text.starts_with("WARN")
+            || text.starts_with("Tracking lost")
+            || text.contains("Link lost")
+            || text.contains("stalled")
+        {
             tracing::warn!("{text}");
         } else {
             tracing::info!("{text}");
@@ -359,10 +354,22 @@ impl MappingEngine {
             s.telemetry.pos = [0.0; 3];
             s.telemetry.quat = [1.0, 0.0, 0.0, 0.0];
             s.telemetry.vel = [0.0; 3];
+            s.telemetry.bg = [0.0; 3];
+            s.telemetry.ba = [0.0; 3];
+            s.telemetry.effct_feat_num = 0;
+            s.telemetry.res_mean = 0.0;
+            s.telemetry.points_per_sec = 0.0;
+            s.telemetry.last_scan_span_ms = 0.0;
+            s.telemetry.z_min = -1.0;
+            s.telemetry.z_max = 3.0;
             s.telemetry.health = TrackingHealth::Idle;
+            s.last_saved_info = None;
             s.full_sync_epoch = s.full_sync_epoch.wrapping_add(1);
             s.version = s.version.wrapping_add(1);
             s.push_log("Cleared map, keyframes, and trajectory.");
+        }
+        if self.ros2.is_enabled() {
+            self.ros2.send(Ros2OutMsg::ClearVisuals);
         }
     }
 
@@ -397,6 +404,7 @@ impl MappingEngine {
         self.stop();
         self.clear_map();
         self.update_live_export(&cfg);
+        self.ros2.sync_runtime_config(&cfg);
         self.ros2.send(Ros2OutMsg::StaticExtrinsic {
             extrinsic_t: cfg.profile.lio.extrinsic_t,
             extrinsic_r: cfg.profile.lio.extrinsic_r,
@@ -457,6 +465,11 @@ impl MappingEngine {
         self.stop();
         self.clear_map();
         self.update_live_export(&cfg);
+        self.ros2.sync_runtime_config(&cfg);
+        self.ros2.send(Ros2OutMsg::StaticExtrinsic {
+            extrinsic_t: cfg.profile.lio.extrinsic_t,
+            extrinsic_r: cfg.profile.lio.extrinsic_r,
+        });
         self.stop_flag.store(false, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
 
@@ -504,6 +517,11 @@ impl MappingEngine {
         self.stop();
         self.clear_map();
         self.update_live_export(&cfg);
+        self.ros2.sync_runtime_config(&cfg);
+        self.ros2.send(Ros2OutMsg::StaticExtrinsic {
+            extrinsic_t: [0.0, 0.0, 0.0],
+            extrinsic_r: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+        });
         self.stop_flag.store(false, Ordering::SeqCst);
         self.pause_flag.store(false, Ordering::SeqCst);
         self.optimize_now_flag.store(false, Ordering::SeqCst);
@@ -570,12 +588,7 @@ impl MappingEngine {
             let tp = dir.join("pos_log.txt");
             (mp, tp, exp.export.format)
         } else {
-            let p = PathBuf::from(trimmed);
-            let full = if p.is_absolute() {
-                p
-            } else {
-                exp.output_dir.join(p)
-            };
+            let full = cfg.resolve_safe_save_target(trimmed)?;
             let fmt = MapFormat::from_path_ext(&full, exp.export.format);
             let stem = full
                 .file_stem()
@@ -585,7 +598,7 @@ impl MappingEngine {
             (full, tp, fmt)
         };
 
-        let z_clip = if exp.export.apply_z_clip_on_export && exp.z_clip_enabled {
+        let z_clip = if exp.export.apply_z_clip_on_export {
             Some((exp.z_clip_min, exp.z_clip_max))
         } else {
             None
@@ -675,9 +688,10 @@ impl MappingEngine {
             },
             ControlCommand::SwitchProfile(name) => {
                 let was_running = self.is_running();
-                match cfg.reload_profile(&name) {
+                match cfg.reload_profile_safe(&name) {
                     Ok(path) => {
                         self.update_live_export(cfg);
+                        self.ros2.sync_runtime_config(cfg);
                         if was_running {
                             self.start_configured_mode(cfg.clone());
                             format!(
@@ -686,6 +700,10 @@ impl MappingEngine {
                                 path.display()
                             )
                         } else {
+                            self.ros2.send(Ros2OutMsg::StaticExtrinsic {
+                                extrinsic_t: cfg.profile.lio.extrinsic_t,
+                                extrinsic_r: cfg.profile.lio.extrinsic_r,
+                            });
                             format!(
                                 "ok: loaded profile '{}' ({})",
                                 cfg.env.profile,
@@ -719,8 +737,14 @@ impl MappingEngine {
                     Ok(fresh) => {
                         *cfg = fresh;
                         self.update_live_export(cfg);
+                        self.ros2.sync_runtime_config(cfg);
                         if was_running {
                             self.start_configured_mode(cfg.clone());
+                        } else {
+                            self.ros2.send(Ros2OutMsg::StaticExtrinsic {
+                                extrinsic_t: cfg.profile.lio.extrinsic_t,
+                                extrinsic_r: cfg.profile.lio.extrinsic_r,
+                            });
                         }
                         format!(
                             "ok: reloaded {} + profile {}",
@@ -737,6 +761,13 @@ impl MappingEngine {
             ControlCommand::PatchParam(patch) => match cfg.apply_yaml_patch(&patch) {
                 Ok(msg) => {
                     self.update_live_export(cfg);
+                    self.ros2.sync_runtime_config(cfg);
+                    if !self.is_running() {
+                        self.ros2.send(Ros2OutMsg::StaticExtrinsic {
+                            extrinsic_t: cfg.profile.lio.extrinsic_t,
+                            extrinsic_r: cfg.profile.lio.extrinsic_r,
+                        });
+                    }
                     format!("ok: {msg}")
                 }
                 Err(e) => {
@@ -872,6 +903,22 @@ enum WorkerPacket {
     Lidar(AviaMsg, f32, bool),
 }
 
+/// Convert a sensor/FAST-LIO timestamp (seconds) into a consistent ROS 2 epoch timestamp.
+/// - In `ros2_topics` mode, preserves the exact incoming bag/driver timestamp directly.
+/// - In `livox_sdk2` / `sim` mode, anchors the first sample ONCE to wall-clock ROS epoch time
+///   so all IMU, scans, odometry, pose, path, and `/tf` messages share a jitter-free clock!
+#[inline]
+fn to_ros_stamp(sensor_sec: f64, preserve_direct: bool, epoch_offset: &mut Option<f64>) -> f64 {
+    if !sensor_sec.is_finite() || sensor_sec <= 0.0 {
+        return wall_ros_time_sec();
+    }
+    if preserve_direct || sensor_sec > 1_000_000_000.0 {
+        return sensor_sec;
+    }
+    let off = *epoch_offset.get_or_insert_with(|| wall_ros_time_sec() - sensor_sec);
+    sensor_sec + off
+}
+
 fn push_rebuilt_slam_map(
     slam: &SlamBackend,
     dyn_cfg: &DynamicFilterConfig,
@@ -879,6 +926,7 @@ fn push_rebuilt_slam_map(
     synced_dense_len: &mut usize,
     shared: &Arc<Mutex<SharedMapData>>,
     ros2: &Ros2Handle,
+    stamp_sec: f64,
 ) -> u64 {
     let (pts, traj, links, cleaned) = slam.rebuild_global_map(dyn_cfg);
     dense_map.reset_from_points(&pts);
@@ -896,12 +944,15 @@ fn push_rebuilt_slam_map(
             })
             .collect();
         ros2.send(Ros2OutMsg::MapCloud {
+            stamp_sec,
             points: dense_map.points.clone(),
         });
         ros2.send(Ros2OutMsg::Path {
+            stamp_sec,
             points: traj.clone(),
         });
         ros2.send(Ros2OutMsg::LoopMarkers {
+            stamp_sec,
             links: links.clone(),
             keyframes: kf_pts,
         });
@@ -959,6 +1010,10 @@ fn run_livox_worker(
     let (tx, rx) = mpsc::channel::<WorkerPacket>();
     let mut sdk_guard: Option<Sdk> = None;
     let mut runtime_json_path: Option<PathBuf> = None;
+    let mut ros2_fwd_handle: Option<JoinHandle<()>> = None;
+    let is_ros2_input = cfg.env.runtime.input_source == InputSource::Ros2Topics;
+    let mut ros_epoch_offset: Option<f64> = None;
+    let mut last_ros_stamp = wall_ros_time_sec();
 
     match cfg.env.runtime.input_source {
         InputSource::Ros2Topics => {
@@ -976,7 +1031,7 @@ fn run_livox_worker(
             ros2.set_sensor_sink(Some(ros_tx));
             let fwd_tx = tx.clone();
             let stop_fwd = stop_flag.clone();
-            std::thread::Builder::new()
+            ros2_fwd_handle = std::thread::Builder::new()
                 .name("ros2-input-forwarder".to_string())
                 .spawn(move || {
                     while !stop_fwd.load(Ordering::Relaxed) {
@@ -1044,8 +1099,7 @@ fn run_livox_worker(
 
             if let Ok(mut s) = shared.lock() {
                 s.push_log(format!(
-                    "Livox-SDK2 started (host_ip={}, ports={}/{}). Listening for Mid-360 packets...",
-                    cfg.env.network.host_ip,
+                    "Livox-SDK2 started (host_ip={effective_host_ip}, ports={}/{}). Listening for Mid-360 packets...",
                     cfg.env.network.host_ports.point,
                     cfg.env.network.host_ports.imu
                 ));
@@ -1268,8 +1322,10 @@ fn run_livox_worker(
     let mut last_scan_span_ms = 0.0f32;
     let mut using_hw_clock = false;
     let mut logged_clock_diag = false;
-    let mut prev_good_odom_pos: Option<[f64; 3]> = None;
-    let mut prev_good_odom_quat: Option<[f64; 4]> = None;
+    let mut prev_odom_pos: Option<[f64; 3]> = None;
+    let mut prev_odom_quat: Option<[f64; 4]> = None;
+    let mut prev_odom_time: Option<f64> = None;
+    let max_speed_mps = cfg.profile.lio.max_speed_mps.clamp(1.0, 60.0);
     let mut preview_ring: Vec<PointGpu> = Vec::with_capacity(60_000);
     let mut synced_dense_len: usize = 0;
     let mut dirty_map = false;
@@ -1302,6 +1358,7 @@ fn run_livox_worker(
                     &mut synced_dense_len,
                     &shared,
                     &ros2,
+                    last_ros_stamp,
                 );
                 force_full_sync = false;
                 has_optimized_map = true;
@@ -1333,6 +1390,7 @@ fn run_livox_worker(
                     &mut synced_dense_len,
                     &shared,
                     &ros2,
+                    last_ros_stamp,
                 );
                 force_full_sync = false;
                 has_optimized_map = true;
@@ -1452,16 +1510,27 @@ fn run_livox_worker(
             match pkt {
                 WorkerPacket::Imu(imu, hw) => {
                     using_hw_clock = hw;
-                    if imu.stamp <= last_imu_stamp {
+                    // Handle ros2 bag --loop backward timestamp jumps cleanly instead of locking out
+                    if imu.stamp + 1.0 < last_imu_stamp {
+                        tracing::info!(
+                            prev = last_imu_stamp,
+                            now = imu.stamp,
+                            "Detected backward IMU timestamp jump (bag loop/restart) — resetting clock tracker"
+                        );
+                        ros_epoch_offset = None;
+                    } else if imu.stamp <= last_imu_stamp {
                         continue;
                     }
                     last_imu_stamp = imu.stamp;
+                    let ros_ts = to_ros_stamp(imu.stamp, is_ros2_input, &mut ros_epoch_offset);
+                    last_ros_stamp = ros_ts;
                     n_imu += 1;
                     last_imu_acc = imu.acc;
                     last_imu_gyr = imu.gyr;
-                    if ros2.is_enabled() {
+                    // Never re-publish IMU when ingesting from ROS 2 topics (prevents DDS feedback loops!)
+                    if ros2.is_enabled() && !is_ros2_input {
                         ros2.send(Ros2OutMsg::Imu {
-                            stamp_sec: imu.stamp,
+                            stamp_sec: ros_ts,
                             acc: imu.acc,
                             gyr: imu.gyr,
                         });
@@ -1481,7 +1550,9 @@ fn run_livox_worker(
                                 "First scan received: {} pts, span={:.1} ms, clock={}",
                                 msg.points.len(),
                                 span_ms,
-                                if hw {
+                                if is_ros2_input {
+                                    "ROS 2 topic stamp"
+                                } else if hw {
                                     "Mid-360 HW ns (synced)"
                                 } else {
                                     "Host monotonic"
@@ -1489,12 +1560,21 @@ fn run_livox_worker(
                             ));
                         }
                     }
-                    if msg.stamp <= last_lidar_stamp {
+                    if msg.stamp + 1.0 < last_lidar_stamp {
+                        tracing::info!(
+                            prev = last_lidar_stamp,
+                            now = msg.stamp,
+                            "Detected backward LiDAR timestamp jump (bag loop/restart) — resetting clock tracker"
+                        );
+                        ros_epoch_offset = None;
+                    } else if msg.stamp <= last_lidar_stamp {
                         continue;
                     }
                     last_lidar_stamp = msg.stamp;
+                    let ros_ts = to_ros_stamp(msg.stamp, is_ros2_input, &mut ros_epoch_offset);
+                    last_ros_stamp = ros_ts;
 
-                    if ros2.publish_raw_enabled() {
+                    if ros2.publish_raw_enabled() && !is_ros2_input {
                         let raw_pts: Vec<PointGpu> = msg
                             .points
                             .iter()
@@ -1506,7 +1586,7 @@ fn run_livox_worker(
                             })
                             .collect();
                         ros2.send(Ros2OutMsg::RawScan {
-                            stamp_sec: msg.stamp,
+                            stamp_sec: ros_ts,
                             points: raw_pts,
                         });
                     }
@@ -1526,6 +1606,12 @@ fn run_livox_worker(
                                         intensity: p.reflectivity as f32,
                                     });
                                 }
+                            }
+                            if ros2.is_enabled() {
+                                ros2.send(Ros2OutMsg::RegisteredScan {
+                                    stamp_sec: ros_ts,
+                                    points: preview_ring.clone(),
+                                });
                             }
                             n_frames += 1;
                             dirty_map = true;
@@ -1570,8 +1656,9 @@ fn run_livox_worker(
                                     &imu_pts,
                                 );
                                 let (rp, rq) = pos_quat_from_iso(&reloc_iso);
-                                prev_good_odom_pos = Some(rp);
-                                prev_good_odom_quat = Some(rq);
+                                prev_odom_pos = Some(rp);
+                                prev_odom_quat = Some(rq);
+                                prev_odom_time = Some(res.time);
                                 consecutive_degraded = 0;
                                 need_relocalize = false;
                                 n_relocs += 1;
@@ -1597,9 +1684,17 @@ fn run_livox_worker(
                         let speed =
                             (res.vel[0].powi(2) + res.vel[1].powi(2) + res.vel[2].powi(2)).sqrt();
 
-                        let mut frame_ok =
-                            res.effct_feat_num >= 40 && res.res_mean < 0.11 && speed < 5.0;
-                        if let (Some(pp), Some(pq)) = (prev_good_odom_pos, prev_good_odom_quat) {
+                        // Compare against the immediately previous frame scaled by actual dt so a single
+                        // dropped scan or fast vehicle motion never permanently latches `frame_ok = false`.
+                        let mut frame_ok = res.effct_feat_num >= 40
+                            && res.res_mean < 0.11
+                            && speed < max_speed_mps;
+                        if let (Some(pp), Some(pq)) = (prev_odom_pos, prev_odom_quat) {
+                            let dt = prev_odom_time
+                                .map(|pt| (res.time - pt).clamp(0.05, 1.0))
+                                .unwrap_or(0.1);
+                            let max_dp = (max_speed_mps * dt * 1.4).max(0.65);
+                            let max_dtheta_deg = (420.0 * dt).clamp(42.0, 140.0);
                             let dp = ((odom_pos[0] - pp[0]).powi(2)
                                 + (odom_pos[1] - pp[1]).powi(2)
                                 + (odom_pos[2] - pp[2]).powi(2))
@@ -1611,14 +1706,23 @@ fn run_livox_worker(
                                 .abs()
                                 .clamp(0.0, 1.0);
                             let dtheta_deg = 2.0 * dot.acos().to_degrees();
-                            if dp > 0.65 || dtheta_deg > 42.0 {
+                            if dp > max_dp || dtheta_deg > max_dtheta_deg {
                                 frame_ok = false;
                                 tracing::debug!(
                                     dp = format_args!("{dp:.3}"),
+                                    max_dp = format_args!("{max_dp:.2}"),
                                     dtheta_deg = format_args!("{dtheta_deg:.1}"),
                                     "Divergence guard rejected odometry jump"
                                 );
                             }
+                        }
+                        // Always advance previous-frame reference on finite states so tracking can self-recover
+                        if odom_pos.iter().all(|v| v.is_finite())
+                            && odom_quat.iter().all(|v| v.is_finite())
+                        {
+                            prev_odom_pos = Some(odom_pos);
+                            prev_odom_quat = Some(odom_quat);
+                            prev_odom_time = Some(res.time);
                         }
 
                         if n_frames <= 3 {
@@ -1629,8 +1733,6 @@ fn run_livox_worker(
                         } else if frame_ok {
                             health = TrackingHealth::Good;
                             consecutive_degraded = 0;
-                            prev_good_odom_pos = Some(odom_pos);
-                            prev_good_odom_quat = Some(odom_quat);
                         } else {
                             health = TrackingHealth::Degraded;
                             n_rejected += 1;
@@ -1657,6 +1759,10 @@ fn run_livox_worker(
                             }
                         }
 
+                        let frame_ros_ts =
+                            to_ros_stamp(res.time, is_ros2_input, &mut ros_epoch_offset);
+                        last_ros_stamp = frame_ros_ts;
+
                         let mut map_rebuilt_this_frame = false;
                         if !paused && slam.cfg.enabled && frame_ok && !need_relocalize {
                             let imu_pts = m.last_undistorted_imu_points();
@@ -1671,6 +1777,7 @@ fn run_livox_worker(
                                         &mut synced_dense_len,
                                         &shared,
                                         &ros2,
+                                        frame_ros_ts,
                                     );
                                     force_full_sync = false;
                                     has_optimized_map = true;
@@ -1689,7 +1796,7 @@ fn run_livox_worker(
 
                         let world_scan = m.last_undistorted_world_points();
 
-                        // Publish per-scan registered cloud + odometry + REP-105 TF to ROS 2
+                        // Publish per-scan registered cloud + odometry + REP-105 TF with IDENTICAL timestamp!
                         if ros2.is_enabled() {
                             let reg_pts: Vec<PointGpu> = world_scan
                                 .iter()
@@ -1707,14 +1814,21 @@ fn run_livox_worker(
                                 })
                                 .collect();
                             ros2.send(Ros2OutMsg::RegisteredScan {
-                                stamp_sec: res.time,
+                                stamp_sec: frame_ros_ts,
                                 points: reg_pts,
                             });
+                            let ang_vel_body = [
+                                last_imu_gyr[0] - res.bg[0],
+                                last_imu_gyr[1] - res.bg[1],
+                                last_imu_gyr[2] - res.bg[2],
+                            ];
                             ros2.send(Ros2OutMsg::OdometryAndTf {
-                                stamp_sec: res.time,
+                                stamp_sec: frame_ros_ts,
                                 odom_pose: odom_iso,
                                 odom_to_map: slam.odom_to_map,
-                                vel: [res.vel[0], res.vel[1], res.vel[2]],
+                                vel_world: [res.vel[0], res.vel[1], res.vel[2]],
+                                ang_vel_body,
+                                res_mean_m: res.res_mean,
                             });
                         }
 
@@ -1782,7 +1896,10 @@ fn run_livox_worker(
                             None
                         };
                         if let Some(traj) = traj_for_ros {
-                            ros2.send(Ros2OutMsg::Path { points: traj });
+                            ros2.send(Ros2OutMsg::Path {
+                                stamp_sec: frame_ros_ts,
+                                points: traj,
+                            });
                         }
                     } else {
                         if !m.is_waiting_for_imu() {
@@ -1794,13 +1911,35 @@ fn run_livox_worker(
             }
         }
 
-        // Periodic ROS 2 global map cloud publisher (configurable Hz)
-        if ros2.is_enabled() && last_ros_map_pub.elapsed() >= map_pub_interval {
+        // Periodic ROS 2 global map cloud publisher (configurable Hz; supports both dense & ikd-Tree modes)
+        if ros2.is_enabled() && !preview_only && last_ros_map_pub.elapsed() >= map_pub_interval {
             last_ros_map_pub = Instant::now();
-            if !dense_map.points.is_empty() {
+            if (use_dense_map || has_optimized_map) && !dense_map.points.is_empty() {
                 ros2.send(Ros2OutMsg::MapCloud {
+                    stamp_sec: last_ros_stamp,
                     points: dense_map.points.clone(),
                 });
+            } else if !use_dense_map && !has_optimized_map {
+                if let Some(m) = mapping.as_mut() {
+                    m.ikdtree.flatten_to_storage();
+                    if !m.ikdtree.pcl_storage.is_empty() {
+                        let pts: Vec<PointGpu> = m
+                            .ikdtree
+                            .pcl_storage
+                            .iter()
+                            .map(|p| PointGpu {
+                                x: p.x,
+                                y: p.y,
+                                z: p.z,
+                                intensity: p.intensity,
+                            })
+                            .collect();
+                        ros2.send(Ros2OutMsg::MapCloud {
+                            stamp_sec: last_ros_stamp,
+                            points: pts,
+                        });
+                    }
+                }
             }
         }
 
@@ -1893,6 +2032,17 @@ fn run_livox_worker(
         }
     }
 
+    // Stop sensor ingestion BEFORE final PGO & auto-save (critical for auto-stop timer!)
+    stop_flag.store(true, Ordering::SeqCst);
+    ros2.set_sensor_sink(None);
+    if let Some(h) = ros2_fwd_handle.take() {
+        let _ = h.join();
+    }
+    drop(sdk_guard);
+    if let Some(p) = runtime_json_path.take() {
+        let _ = std::fs::remove_file(p);
+    }
+
     // Final PGO + multi-keyframe dynamic cleanup rebuild, then optional auto-save
     if let Some(m) = mapping.as_mut() {
         if slam.cfg.enabled && !slam.loop_edges.is_empty() {
@@ -1904,6 +2054,7 @@ fn run_livox_worker(
                 &mut synced_dense_len,
                 &shared,
                 &ros2,
+                last_ros_stamp,
             );
             has_optimized_map = true;
         }
@@ -1938,6 +2089,7 @@ fn run_livox_worker(
 
         if ros2.is_enabled() && !final_pts.is_empty() {
             ros2.send(Ros2OutMsg::MapCloud {
+                stamp_sec: last_ros_stamp,
                 points: final_pts.clone(),
             });
         }
@@ -1949,12 +2101,6 @@ fn run_livox_worker(
         if exp.export.auto_save_on_stop && !final_pts.is_empty() {
             auto_save_session(&exp, &final_pts, &poses_copy, &shared);
         }
-    }
-
-    ros2.set_sensor_sink(None);
-    drop(sdk_guard);
-    if let Some(p) = runtime_json_path {
-        let _ = std::fs::remove_file(p);
     }
 
     if let Ok(mut s) = shared.lock() {
@@ -2012,6 +2158,8 @@ fn run_sim_worker(
     let mut last_ros_map_pub = Instant::now();
 
     let t0 = Instant::now();
+    let mut ros_epoch_offset: Option<f64> = None;
+    let mut last_ros_stamp = wall_ros_time_sec();
     let mut n_sensor = 0u64;
     let mut n_imu = 0u64;
     let mut n_frames = 0u64;
@@ -2029,6 +2177,7 @@ fn run_sim_worker(
                 &mut synced_dense_len,
                 &shared,
                 &ros2,
+                last_ros_stamp,
             );
             force_full_sync = false;
             has_optimized_map = true;
@@ -2047,9 +2196,11 @@ fn run_sim_worker(
                 n_imu += 1;
                 last_imu_acc = imu.acc;
                 last_imu_gyr = imu.gyr;
+                let ros_ts = to_ros_stamp(imu.stamp, false, &mut ros_epoch_offset);
+                last_ros_stamp = ros_ts;
                 if ros2.is_enabled() {
                     ros2.send(Ros2OutMsg::Imu {
-                        stamp_sec: imu.stamp,
+                        stamp_sec: ros_ts,
                         acc: imu.acc,
                         gyr: imu.gyr,
                     });
@@ -2070,6 +2221,8 @@ fn run_sim_worker(
             if let Some(res) = mapping.run_once() {
                 n_frames += 1;
                 slam.set_world_gravity(mapping.gravity_vec());
+                let frame_ros_ts = to_ros_stamp(res.time, false, &mut ros_epoch_offset);
+                last_ros_stamp = frame_ros_ts;
                 let odom_iso = iso_from_pos_quat([res.pos[0], res.pos[1], res.pos[2]], res.quat);
                 let mut rebuilt = false;
                 if slam.cfg.enabled {
@@ -2083,6 +2236,7 @@ fn run_sim_worker(
                                 &mut synced_dense_len,
                                 &shared,
                                 &ros2,
+                                frame_ros_ts,
                             );
                             force_full_sync = false;
                             has_optimized_map = true;
@@ -2116,14 +2270,21 @@ fn run_sim_worker(
                         })
                         .collect();
                     ros2.send(Ros2OutMsg::RegisteredScan {
-                        stamp_sec: res.time,
+                        stamp_sec: frame_ros_ts,
                         points: reg_pts,
                     });
+                    let ang_vel_body = [
+                        last_imu_gyr[0] - res.bg[0],
+                        last_imu_gyr[1] - res.bg[1],
+                        last_imu_gyr[2] - res.bg[2],
+                    ];
                     ros2.send(Ros2OutMsg::OdometryAndTf {
-                        stamp_sec: res.time,
+                        stamp_sec: frame_ros_ts,
                         odom_pose: odom_iso,
                         odom_to_map: slam.odom_to_map,
-                        vel: [res.vel[0], res.vel[1], res.vel[2]],
+                        vel_world: [res.vel[0], res.vel[1], res.vel[2]],
+                        ang_vel_body,
+                        res_mean_m: res.res_mean,
                     });
                 }
 
@@ -2183,7 +2344,10 @@ fn run_sim_worker(
                     None
                 };
                 if let Some(traj) = traj_for_ros {
-                    ros2.send(Ros2OutMsg::Path { points: traj });
+                    ros2.send(Ros2OutMsg::Path {
+                        stamp_sec: frame_ros_ts,
+                        points: traj,
+                    });
                 }
             } else if !mapping.is_waiting_for_imu() {
                 n_skipped += 1;
@@ -2196,10 +2360,30 @@ fn run_sim_worker(
 
         if ros2.is_enabled() && last_ros_map_pub.elapsed() >= map_pub_interval {
             last_ros_map_pub = Instant::now();
-            if !dense_map.points.is_empty() {
+            if (use_dense_map || has_optimized_map) && !dense_map.points.is_empty() {
                 ros2.send(Ros2OutMsg::MapCloud {
+                    stamp_sec: last_ros_stamp,
                     points: dense_map.points.clone(),
                 });
+            } else if !use_dense_map && !has_optimized_map {
+                mapping.ikdtree.flatten_to_storage();
+                if !mapping.ikdtree.pcl_storage.is_empty() {
+                    let pts: Vec<PointGpu> = mapping
+                        .ikdtree
+                        .pcl_storage
+                        .iter()
+                        .map(|p| PointGpu {
+                            x: p.x,
+                            y: p.y,
+                            z: p.z,
+                            intensity: p.intensity,
+                        })
+                        .collect();
+                    ros2.send(Ros2OutMsg::MapCloud {
+                        stamp_sec: last_ros_stamp,
+                        points: pts,
+                    });
+                }
             }
         }
 
@@ -2278,6 +2462,7 @@ fn run_sim_worker(
             &mut synced_dense_len,
             &shared,
             &ros2,
+            last_ros_stamp,
         );
         has_optimized_map = true;
     }
@@ -2319,6 +2504,7 @@ fn run_sim_worker(
 
     if ros2.is_enabled() && !final_pts.is_empty() {
         ros2.send(Ros2OutMsg::MapCloud {
+            stamp_sec: last_ros_stamp,
             points: final_pts.clone(),
         });
     }
@@ -2351,7 +2537,7 @@ pub fn auto_save_session(
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let dir = exp.output_dir.join(format!("map_{ts}"));
     let map_path = dir.join(format!("map.{}", exp.export.format.extension()));
-    let z_clip = if exp.export.apply_z_clip_on_export && exp.z_clip_enabled {
+    let z_clip = if exp.export.apply_z_clip_on_export {
         Some((exp.z_clip_min, exp.z_clip_max))
     } else {
         None
@@ -2403,11 +2589,20 @@ fn compute_z_bounds(pts: &[PointGpu]) -> (f32, f32) {
 /// 5-second live end-to-end hardware diagnostic running the real `run_livox_worker`
 /// against the connected Mid-360 and printing live telemetry & logs.
 pub fn run_live_diag(mut cfg: AppConfig) {
+    if cfg.env.runtime.input_source != InputSource::LivoxSdk2 {
+        tracing::warn!(
+            "--diag checks direct Livox Mid-360 hardware (overriding input_source from '{}' to 'livox_sdk2')",
+            cfg.env.runtime.input_source.as_str()
+        );
+        cfg.env.runtime.input_source = InputSource::LivoxSdk2;
+    }
     cfg.env.export.auto_save_on_stop = false;
     let mut engine = MappingEngine::new(Ros2Handle::disabled());
     engine.start_live_mapping(cfg);
+    let mut failed_early = false;
     for sec in 1..=5 {
         std::thread::sleep(Duration::from_secs(1));
+        let running = engine.is_running();
         let s = engine.shared.lock().unwrap_or_else(|e| e.into_inner());
         let t = &s.telemetry;
         println!(
@@ -2428,6 +2623,17 @@ pub fn run_live_diag(mut cfg: AppConfig) {
             t.pos[2],
             t.rejected_frames,
         );
+        if !running {
+            failed_early = true;
+            eprintln!("Diagnostic worker exited early! Recent logs:");
+            for line in &s.logs {
+                eprintln!("  {line}");
+            }
+            break;
+        }
     }
     engine.stop();
+    if failed_early {
+        std::process::exit(1);
+    }
 }

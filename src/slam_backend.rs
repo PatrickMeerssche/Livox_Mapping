@@ -176,13 +176,21 @@ fn pose_edge_error(
 }
 
 pub fn iso_from_pos_quat(pos: [f64; 3], quat_wxyz: [f64; 4]) -> Isometry3<f64> {
-    let q = UnitQuaternion::from_quaternion(Quaternion::new(
-        quat_wxyz[0],
-        quat_wxyz[1],
-        quat_wxyz[2],
-        quat_wxyz[3],
-    ));
-    Isometry3::from_parts(Translation3::new(pos[0], pos[1], pos[2]), q)
+    let px = if pos[0].is_finite() { pos[0] } else { 0.0 };
+    let py = if pos[1].is_finite() { pos[1] } else { 0.0 };
+    let pz = if pos[2].is_finite() { pos[2] } else { 0.0 };
+    let norm_sq = quat_wxyz.iter().map(|v| v * v).sum::<f64>();
+    let q = if norm_sq.is_finite() && norm_sq > 1e-12 {
+        UnitQuaternion::from_quaternion(Quaternion::new(
+            quat_wxyz[0],
+            quat_wxyz[1],
+            quat_wxyz[2],
+            quat_wxyz[3],
+        ))
+    } else {
+        UnitQuaternion::identity()
+    };
+    Isometry3::from_parts(Translation3::new(px, py, pz), q)
 }
 
 pub fn pos_quat_from_iso(iso: &Isometry3<f64>) -> ([f64; 3], [f64; 4]) {
